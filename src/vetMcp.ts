@@ -137,7 +137,15 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
     ? await llmReview({ kind: "mcp", name: entry.name, description: entry.description ?? "", files: reviewFiles })
     : { status: "skipped" as const, reason: "No source or tool descriptions available to review." };
 
-  const { verdict, risk, reasons } = decide({ staticFindings: findings, llm, partnerAudits: [], hasCode, reviewReasons });
+  const { verdict, risk, reasons } = decide({
+    staticFindings: findings,
+    llm,
+    partnerAudits: [],
+    hasCode,
+    reviewReasons,
+    // Package source only. Remote servers have tool descriptions (markdown), which never downgrade anyway.
+    reviewMayDowngradeStatic: true,
+  });
 
   const result: VetResult = {
     kind: "mcp",

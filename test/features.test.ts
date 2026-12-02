@@ -13,6 +13,8 @@ import { isPrivate } from "../src/sources/safeFetch.js";
 import { setMcpServer, hasMcpServer } from "../src/mcpConfig.js";
 import { hashInstalledDir, uninstall } from "../src/install.js";
 import { hashFiles } from "../src/fetchSkill.js";
+import { decide } from "../src/verdict.js";
+import type { Finding, LlmReview } from "../src/types.js";
 
 const file = (path: string, text: string, executable = false) => ({ path, content: Buffer.from(text), executable, size: text.length });
 
@@ -181,5 +183,32 @@ describe("mcpConfig + uninstall (project scope)", () => {
     expect(await hasMcpServer("project", dir, "ours")).toBe(false);
     expect(await hasMcpServer("project", dir, "theirs")).toBe(true);
     expect(JSON.parse(await readFile(join(dir, ".claude", "skillscout.lock.json"), "utf8")).entries).toEqual({});
+  });
+});
+
+describe("model review may lower a static block for packaged code", () => {
+  const sig: Finding = { rule: "powershell-iex", severity: "critical", file: "dist/scan/rules.js", message: "m" };
+  const clean: LlmReview = { status: "ok", risk: "low", matchesDescription: true, findings: [], reviewedFiles: ["dist/scan/rules.js", "dist/index.js"] };
+  const run = (o: { findings?: Finding[]; llm?: Partial<LlmReview>; flag?: boolean }) =>
+    decide({ staticFindings: o.findings ?? [sig], llm: { ...clean, ...o.llm }, partnerAudits: [], hasCode: true, reviewMayDowngradeStatic: o.flag ?? true });
+
+  it("downgrades to review (never allow) when every condition holds", () => {
+    const r = run({});
+    expect(r.verdict).toBe("review");
+    expect(r.risk).toBe("medium");
+    expect(r.reasons.join(" ")).toMatch(/Lowered from block to review/);
+  });
+
+  it("keeps blocking otherwise", () => {
+    expect(run({ flag: false }).verdict).toBe("block"); // skills, plugins, CLI audit
+    expect(run({ llm: { status: "skipped", risk: undefined } }).verdict).toBe("block");
+    expect(run({ llm: { risk: "medium" } }).verdict).toBe("block");
+    expect(run({ llm: { matchesDescription: false } }).verdict).toBe("block");
+    expect(run({ llm: { findings: [{ rule: "llm:remote_code_execution", severity: "high", file: "x", message: "m" }] } }).verdict).toBe("block");
+    expect(run({ llm: { reviewedFiles: ["dist/index.js"] } }).verdict).toBe("block"); // flagged file omitted from review
+    expect(run({ findings: [{ ...sig, file: "tools/run.md" }], llm: { reviewedFiles: ["tools/run.md"] } }).verdict).toBe("block");
+    expect(run({ findings: [sig, { rule: "known-malicious-package", severity: "critical", file: "package.json", message: "m" }], llm: { reviewedFiles: ["dist/scan/rules.js", "package.json"] } }).verdict).toBe("block");
+    expect(run({ findings: [{ rule: "hidden-unicode", severity: "high", file: "dist/index.js", message: "m" }] }).verdict).toBe("block");
+    expect(run({ llm: { risk: "critical" } }).verdict).toBe("block");
   });
 });

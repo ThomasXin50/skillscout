@@ -82,6 +82,8 @@ export interface LlmReview {
   matchesDescription?: boolean;
   findings?: Finding[];
   reason?: string;
+  /** Paths the reviewer actually saw (files can be omitted for length). */
+  reviewedFiles?: string[];
 }
 
 export interface VetResult {

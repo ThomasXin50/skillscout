@@ -147,7 +147,7 @@ export function scanFiles(files: ScanInput[]): Finding[] {
     const isMd = MARKDOWN.test(f.path);
 
     // Hidden characters: the classic way to smuggle instructions past a human reviewer.
-    const invisible = describeInvisible(text.replace(/^﻿/, ""));
+    const invisible = describeInvisible(text.replace(/^\uFEFF/, ""));
     if (invisible.length) {
       const sev: Severity = invisible.some((c) => /^U\+(202[A-E]|206[6-9]|E00)/.test(c)) ? "high" : "medium";
       findings.push({ rule: "hidden-unicode", severity: sev, file: f.path, message: "Contains invisible/bidi control characters", excerpt: invisible.slice(0, 8).join(" ") });

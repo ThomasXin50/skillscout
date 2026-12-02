@@ -51,6 +51,18 @@ It scans `./.claude/skills` by default; pass directories to scan others (for exa
 - **review**: a high or medium rating from the model review or partner audits, or code that hasn't had a model review. Plugins with hooks always need review.
 - **allow**: anything else. "Allow" means nothing raised a flag. It is not proof of safety.
 
+**One exception, for MCP package code only.** A clean model review can lower a static **block** to **review**, never to allow. Security tools, skillscout included, contain the very patterns the rules look for, and a model can tell a detection signature from a payload. All of these must hold:
+- the review rated the package `safe` or `low`
+- the review found that the behavior matches the description, and raised no high finding of its own
+- every blocking finding is in a code file the reviewer actually read
+
+The exception never applies to:
+- skills or plugins
+- findings in markdown or remote tool descriptions
+- known malware (OSV), hidden Unicode, or bundled binaries
+
+The verdict says when this happened.
+
 Rules grade each hit in context. For example, `curl https://vendor… | bash` in a skill's setup docs is medium. The same pattern is critical from a raw IP, over plain http, from a paste site, or inside a script. Findings in files the agent never loads are capped at low/medium: package READMEs, and a plugin's tests and docs. A skill's own markdown is not capped, because it *is* the agent's instructions.
 
 ## How accurate is it?

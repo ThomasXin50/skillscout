@@ -106,7 +106,7 @@ async function locateSkillDir(ref: SkillRef, sha: string, tree: TreeEntry[]): Pr
 }
 
 export function parseFrontmatter(text: string): Record<string, unknown> {
-  const m = text.match(/^﻿?---\r?\n([\s\S]*?)\r?\n---/);
+  const m = text.match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/);
   if (!m) return {};
   try {
     const v = parseYaml(m[1]!);

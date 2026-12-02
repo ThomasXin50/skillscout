@@ -28,6 +28,34 @@ export interface VerdictInput {
   codeNote?: string;
   /** Extra kind-specific reasons that force at least "review". */
   reviewReasons?: string[];
+  /**
+   * Packaged code only (MCP packages): a clean model review may lower a static
+   * block to "review". Security tools trip pattern rules with their own
+   * signatures; the model can tell a detection pattern from a payload.
+   */
+  reviewMayDowngradeStatic?: boolean;
+}
+
+/** Signals a model review never overrules. */
+const NEVER_DOWNGRADE = new Set(["known-malicious-package", "hidden-unicode", "bundled-binary"]);
+const DOC_FILE = /\.(md|mdx|markdown|txt)$/i;
+
+/** Why a static block may not be downgraded, or undefined if it may. */
+export function downgradeBlocker(input: VerdictInput): string | undefined {
+  const llm = input.llm;
+  if (!input.reviewMayDowngradeStatic) return "not packaged code";
+  if (llm.status !== "ok") return "no model review";
+  if (llm.risk !== "safe" && llm.risk !== "low") return `model review rated it ${llm.risk}`;
+  if (llm.matchesDescription === false) return "behavior does not match the description";
+  if ((llm.findings ?? []).some((f) => f.severity === "high" || f.severity === "critical")) return "model review raised its own high finding";
+  const blocking = input.staticFindings.filter((f) => f.severity === "critical" || f.severity === "high");
+  const seen = new Set(llm.reviewedFiles ?? []);
+  for (const f of blocking) {
+    if (NEVER_DOWNGRADE.has(f.rule)) return `${f.rule} is never overruled`;
+    if (DOC_FILE.test(f.file)) return `finding in ${f.file}, which is documentation or a tool description`;
+    if (!seen.has(f.file)) return `${f.file} was not part of the model review`;
+  }
+  return undefined;
 }
 
 /**
@@ -107,6 +135,22 @@ export function decide(input: VerdictInput): { verdict: Verdict; risk: RiskLevel
   for (const r of input.reviewReasons ?? []) {
     review = true;
     reasons.push(r);
+  }
+
+  if (block) {
+    const blockedByStaticOnly =
+      !(llm.status === "ok" && llm.risk === "critical") &&
+      !input.partnerAudits.some((a) => normalizePartnerRisk(a) === "critical") &&
+      input.staticFindings.some((f) => f.severity === "critical" || f.severity === "high");
+    if (blockedByStaticOnly && downgradeBlocker(input) === undefined) {
+      block = false;
+      review = true;
+      risk = "medium";
+      reasons.push(
+        `Lowered from block to review: the static rules matched in package code, but the separate model review read those files and rated the package ${llm.risk}. ` +
+          "This is common for security tools, whose detection patterns contain the strings they look for. Check the static findings before installing.",
+      );
+    }
   }
 
   const verdict: Verdict = block ? "block" : review ? "review" : "allow";

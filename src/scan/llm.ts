@@ -98,6 +98,7 @@ export async function llmReview(input: ReviewInput): Promise<LlmReview> {
 
   let body = "";
   let truncated = false;
+  const reviewedFiles: string[] = [];
   for (const f of input.files) {
     if (f.content.subarray(0, 8000).includes(0)) continue; // binaries are covered by static rules
     const text = f.content.toString("utf8");
@@ -107,6 +108,7 @@ export async function llmReview(input: ReviewInput): Promise<LlmReview> {
       break;
     }
     body += chunk;
+    reviewedFiles.push(f.path);
   }
 
   const user = `Extension kind: ${input.kind}
@@ -148,6 +150,7 @@ Review the extension above according to your rules and return the JSON verdict.`
       matchesDescription: out.matches_description,
       findings,
       reason: truncated ? "Some files were omitted for length." : undefined,
+      reviewedFiles,
     };
   } catch (e) {
     if (e instanceof Anthropic.AuthenticationError) {
