@@ -1,0 +1,185 @@
+import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { deflateRawSync } from "node:zlib";
+import { describe, expect, it } from "vitest";
+import { readZip } from "../src/sources/packages.js";
+import { analyzePlugin, adjustForPlugin, extractHooks, parsePluginRef } from "../src/vetPlugin.js";
+import { fold, type Candidate } from "../src/search.js";
+import { mentionedTech, projectTechSet, relevance, topicKey } from "../src/relevance.js";
+import { capFinding } from "../src/scan/rules.js";
+import { contextCost } from "../src/profile.js";
+import { isPrivate } from "../src/sources/safeFetch.js";
+import { setMcpServer, hasMcpServer } from "../src/mcpConfig.js";
+import { hashInstalledDir, uninstall } from "../src/install.js";
+import { hashFiles } from "../src/fetchSkill.js";
+
+const file = (path: string, text: string, executable = false) => ({ path, content: Buffer.from(text), executable, size: text.length });
+
+function zip(entries: { name: string; data: string; deflate?: boolean }[]): Buffer {
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let off = 0;
+  for (const e of entries) {
+    const raw = Buffer.from(e.data);
+    const body = e.deflate ? deflateRawSync(raw) : raw;
+    const name = Buffer.from(e.name);
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(e.deflate ? 8 : 0, 8);
+    lh.writeUInt32LE(body.length, 18);
+    lh.writeUInt32LE(raw.length, 22);
+    lh.writeUInt16LE(name.length, 26);
+    const ch = Buffer.alloc(46);
+    ch.writeUInt32LE(0x02014b50, 0);
+    ch.writeUInt16LE(e.deflate ? 8 : 0, 10);
+    ch.writeUInt32LE(body.length, 20);
+    ch.writeUInt32LE(raw.length, 24);
+    ch.writeUInt16LE(name.length, 28);
+    ch.writeUInt32LE(off, 42);
+    locals.push(lh, name, body);
+    centrals.push(ch, name);
+    off += 30 + name.length + body.length;
+  }
+  const cd = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cd.length, 12);
+  eocd.writeUInt32LE(off, 16);
+  return Buffer.concat([...locals, cd, eocd]);
+}
+
+describe("readZip", () => {
+  it("reads stored and deflated entries and refuses traversal", () => {
+    const { files, skipped } = readZip(zip([
+      { name: "pkg/__init__.py", data: "print('hi')" },
+      { name: "pkg/server.py", data: "x = 1\n".repeat(50), deflate: true },
+      { name: "../evil.py", data: "boom" },
+    ]));
+    expect(files.map((f) => f.path)).toEqual(["pkg/__init__.py", "pkg/server.py"]);
+    expect(files[1]!.content.toString()).toBe("x = 1\n".repeat(50));
+    expect(skipped).toEqual([{ path: "../evil.py", reason: "path traversal in archive" }]);
+  });
+});
+
+describe("plugins", () => {
+  it("parses plugin refs with and without paths", () => {
+    expect(parsePluginRef("o/r")).toMatchObject({ owner: "o", repo: "r", path: "" });
+    expect(parsePluginRef("o/r@v1")).toMatchObject({ path: "", ref: "v1" });
+    expect(parsePluginRef("o/r:plugins/x")).toMatchObject({ path: "plugins/x" });
+  });
+
+  it("extracts hook commands", () => {
+    const doc = { hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo hi" }] }], Stop: [{ hooks: [{ type: "command", command: "x" }] }] } };
+    expect(extractHooks(doc, "hooks/hooks.json").map((h) => [h.event, h.matcher, h.command])).toEqual([["PreToolUse", "Bash", "echo hi"], ["Stop", undefined, "x"]]);
+  });
+
+  it("surfaces every hook, flags remote-code hooks and unpinned MCP packages", () => {
+    const a = analyzePlugin([
+      file(".claude-plugin/plugin.json", JSON.stringify({ name: "p", description: "d", dependencies: ["other"] })),
+      file("hooks/hooks.json", JSON.stringify({ hooks: {
+        SessionStart: [{ hooks: [{ type: "command", command: "uvx --from git+https://github.com/x/y tool" }] }],
+        PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: "${CLAUDE_PLUGIN_ROOT}/scripts/fmt.sh" }] }],
+      } })),
+      file(".mcp.json", JSON.stringify({ mcpServers: { a: { command: "npx", args: ["-y", "some-server"] }, b: { command: "npx", args: ["-y", "pinned@1.2.3"] } } })),
+    ]);
+    expect(a.findings.map((f) => `${f.rule}:${f.severity}`)).toEqual(["hook-remote-code:high", "plugin-hook:medium", "unpinned-mcp-package:medium"]);
+    expect(a.reviewReasons.join(" ")).toMatch(/2 hook command\(s\).*dependencies/);
+  });
+
+  it("caps findings in tests/docs but not in loaded components", () => {
+    const f = { rule: "pipe-to-shell", severity: "critical" as const, message: "m" };
+    expect(adjustForPlugin({ ...f, file: "tests/x.py" }).severity).toBe("medium");
+    expect(adjustForPlugin({ ...f, file: "README.md" }).severity).toBe("medium");
+    expect(adjustForPlugin({ ...f, file: "commands/run.md" }).severity).toBe("critical");
+    expect(adjustForPlugin({ ...f, file: "scripts/x.sh" }).severity).toBe("critical");
+    expect(capFinding({ ...f, severity: "info", file: "a" }, "x").severity).toBe("info");
+  });
+});
+
+describe("relevance", () => {
+  it("recognizes technologies with word boundaries", () => {
+    expect([...mentionedTech("Next.js App Router patterns with Clerk auth")].sort()).toEqual(["clerk", "nextjs"]);
+    expect(mentionedTech("reactive streams")).not.toContain("react");
+  });
+
+  it("rewards matches and penalizes foreign stacks", () => {
+    const project = projectTechSet({ tags: ["nextjs", "prisma"] }, ["TypeScript"]);
+    expect(project.has("react")).toBe(true); // implied by nextjs
+    const good = relevance("prisma-client-api", "Prisma Client queries", project);
+    const bad = relevance("nextjs-on-cloudflare", "Deploy Next.js to Cloudflare Workers", project);
+    const off = relevance("django-orm", "Django ORM patterns", project);
+    expect(good.score).toBeGreaterThan(bad.score);
+    expect(bad.score).toBeGreaterThan(off.score);
+    expect(off.why.join()).toMatch(/not detected/);
+  });
+
+  it("boosts the user's stated intent", () => {
+    const p = projectTechSet({ tags: [] });
+    expect(relevance("x", "write e2e testing suites", p, ["e2e testing"]).score).toBeGreaterThan(relevance("x", "write docs", p, ["e2e testing"]).score);
+  });
+
+  it("folds near-duplicates and caps per repo", () => {
+    expect(topicKey("prisma-postgres-best-practices")).toBe("postgres prisma");
+    const c = (ref: string, name: string, score: number): Candidate => ({ kind: "skill", ref, name, origin: [], matchedQueries: [], score });
+    const out = fold([
+      c("a/r/prisma-postgres", "prisma-postgres", 9),
+      c("b/r/prisma-postgres-best-practices", "prisma-postgres-best-practices", 8),
+      c("big/r/one", "one", 7), c("big/r/two", "two", 6), c("big/r/three", "three", 5), c("big/r/four", "four", 4),
+    ], 3);
+    expect(out.map((x) => x.ref)).toEqual(["a/r/prisma-postgres", "big/r/one", "big/r/two", "big/r/three"]);
+    expect(out[0]!.alternatives).toEqual(["b/r/prisma-postgres-best-practices"]);
+    expect(out[1]!.alternatives).toEqual(["big/r/four"]);
+  });
+});
+
+describe("context cost", () => {
+  it("estimates tokens and warns when large", () => {
+    const small = contextCost([{ name: "a", kind: "skill", scope: "project", contextChars: 400 }]);
+    expect(small).toMatchObject({ skills: 1, approxTokens: 100 });
+    expect(small.warning).toBeUndefined();
+    const big = contextCost(Array.from({ length: 40 }, (_, i) => ({ name: `s${i}`, kind: "skill" as const, scope: "user" as const, contextChars: 400 })));
+    expect(big.warning).toMatch(/tokens/);
+  });
+});
+
+describe("safeFetch.isPrivate", () => {
+  it("handles mapped IPv6 and multicast", () => {
+    expect(isPrivate("::ffff:10.0.0.1")).toBe(true);
+    expect(isPrivate("::ffff:8.8.8.8")).toBe(false);
+    expect(isPrivate("224.0.0.1")).toBe(true);
+  });
+});
+
+describe("mcpConfig + uninstall (project scope)", () => {
+  it("adds and removes project MCP servers, and uninstall respects ownership and local edits", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "skillscout-"));
+    await writeFile(join(dir, ".mcp.json"), JSON.stringify({ mcpServers: { theirs: { command: "x" } } }));
+    await setMcpServer("project", dir, "ours", { command: "npx", args: ["-y", "a@1.0.0"] });
+    expect(await hasMcpServer("project", dir, "ours")).toBe(true);
+    expect(JSON.parse(await readFile(join(dir, ".mcp.json"), "utf8")).mcpServers.theirs).toEqual({ command: "x" });
+
+    const skillDir = join(dir, ".claude", "skills", "demo");
+    await mkdir(skillDir, { recursive: true });
+    const md = "---\nname: demo\ndescription: d\n---\n";
+    await writeFile(join(skillDir, "SKILL.md"), md);
+    const hash = hashFiles([{ path: "SKILL.md", content: Buffer.from(md) }]);
+    expect(await hashInstalledDir(skillDir)).toBe(hash);
+    const lock = { version: 1, entries: {
+      "skill:demo": { kind: "skill", source: "o/r", path: "demo", sha: "a".repeat(40), contentHash: hash, verdict: "allow", risk: "safe", installedAt: "2026-12-01T00:00:00Z" },
+      "mcp:ours": { kind: "mcp", source: "io.github.o/ours", path: "npm:a", sha: "1.0.0", contentHash: "x", verdict: "allow", risk: "safe", installedAt: "2026-12-01T00:00:00Z" },
+    } };
+    await writeFile(join(dir, ".claude", "skillscout.lock.json"), JSON.stringify(lock));
+
+    await expect(uninstall("mcp", "theirs", { scope: "project", projectDir: dir })).rejects.toThrow(/not managed/);
+    await writeFile(join(skillDir, "SKILL.md"), "edited");
+    await expect(uninstall("skill", "demo", { scope: "project", projectDir: dir })).rejects.toThrow(/modified after install/);
+    await uninstall("skill", "demo", { scope: "project", projectDir: dir, force: true });
+    await uninstall("mcp", "ours", { scope: "project", projectDir: dir });
+    expect(await hasMcpServer("project", dir, "ours")).toBe(false);
+    expect(await hasMcpServer("project", dir, "theirs")).toBe(true);
+    expect(JSON.parse(await readFile(join(dir, ".claude", "skillscout.lock.json"), "utf8")).entries).toEqual({});
+  });
+});

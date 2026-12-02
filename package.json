@@ -1,0 +1,56 @@
+{
+  "name": "skillscout",
+  "version": "0.1.0",
+  "description": "Find, security-vet and pin-install Claude Code skills, MCP servers and plugins for a project",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "eval": "tsx eval/run.ts"
+  },
+  "keywords": [
+    "mcp",
+    "claude-code",
+    "skills",
+    "security",
+    "mcp-server"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.16.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "semver": "^7.8.6",
+    "undici": "^8.14.0",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/semver": "^7.8.0",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "bin": {
+    "skillscout": "dist/index.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "mcpName": "io.github.ThomasXin50/skillscout",
+  "files": [
+    "dist/**/*.js",
+    "skills"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ThomasXin50/skillscout.git"
+  },
+  "homepage": "https://github.com/ThomasXin50/skillscout#readme",
+  "bugs": {
+    "url": "https://github.com/ThomasXin50/skillscout/issues"
+  }
+}

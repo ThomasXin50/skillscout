@@ -1,0 +1,295 @@
+import { createHash } from "node:crypto";
+import { sanitize } from "./sanitize.js";
+import { llmReview } from "./scan/llm.js";
+import { capFinding, scanFiles } from "./scan/rules.js";
+import { repoProvenance } from "./sources/github.js";
+import { getMcpServer, type McpPackage, type McpRemote, type McpServerEntry } from "./sources/mcpRegistry.js";
+import { npmTarballFiles, npmVersion, npmWeeklyDownloads, pypiFiles, pypiVersion, resolveNpmDeps } from "./sources/packages.js";
+import { osvFindings } from "./sources/osv.js";
+import { probeRemote } from "./sources/remoteProbe.js";
+import { decide } from "./verdict.js";
+import { saveVet } from "./vetCache.js";
+import type { Finding, McpInstallPlan, Provenance, VetResult } from "./types.js";
+
+// Lifecycle scripts that run when a *published* package is installed (prepare does not).
+const INSTALL_SCRIPTS = ["preinstall", "install", "postinstall"];
+const REVIEW_EXT = /\.(m?[jt]s|cjs|py|json|md|toml|cfg)$/i;
+const SKIP_DIRS = /(^|\/)(test|tests|__tests__|examples?|docs?|\.github)\//i;
+
+export interface VetMcpOptions {
+  version?: string;
+  /** Which distribution to vet and install. Default: first npm package, else pypi, else oci, else remote. */
+  prefer?: "package" | "remote";
+  /** Connect to a remote server to list its tools (read-only). Default true. */
+  probeRemote?: boolean;
+}
+
+export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<VetResult> {
+  const entry = await getMcpServer(name, opts.version);
+  const findings: Finding[] = [];
+  const reviewReasons: string[] = [];
+  const notes: string[] = [];
+  let files: { path: string; content: Buffer; executable: boolean }[] = [];
+  let skipped: { path: string; reason: string }[] = [];
+  let hasCode = false;
+  let pin = entry.version;
+  let contentHash = "";
+  let plan: McpInstallPlan | undefined;
+
+  if (entry.status && entry.status !== "active") {
+    findings.push({ rule: "registry-status", severity: "medium", file: "registry", message: `Registry status is "${sanitize(entry.status, 20)}"` });
+  }
+  notes.push(...namespaceNotes(entry));
+
+  const pkg = pickPackage(entry.packages ?? []);
+  const remote = entry.remotes?.[0];
+  const useRemote = (opts.prefer === "remote" && remote) || (!pkg && remote);
+
+  if (!useRemote && pkg) {
+    hasCode = true;
+    if (pkg.registryType === "npm") {
+      const { info, publishedAt } = await npmVersion(pkg.identifier, pkg.version);
+      pin = info.version;
+      contentHash = info.dist.integrity ?? "";
+      const scripts = Object.entries(info.scripts ?? {}).filter(([k]) => INSTALL_SCRIPTS.includes(k));
+      for (const [k, v] of scripts) {
+        findings.push({ rule: "install-script", severity: "high", file: "package.json", message: `Runs an npm "${k}" script on install`, excerpt: sanitize(v, 120) });
+      }
+      if (info.deprecated) findings.push({ rule: "deprecated", severity: "medium", file: "package.json", message: `Package version is deprecated: ${sanitize(info.deprecated, 120)}` });
+      if (publishedAt && Date.now() - Date.parse(publishedAt) < 7 * 86_400_000) notes.push(`Version ${info.version} was published less than 7 days ago.`);
+      const dl = await npmWeeklyDownloads(pkg.identifier);
+      if (dl !== undefined) notes.push(`${dl} npm downloads last week.`);
+      const repoUrl = typeof info.repository === "string" ? info.repository : info.repository?.url;
+      if (entry.repository?.url && repoUrl && normalizeRepo(repoUrl) !== normalizeRepo(entry.repository.url)) {
+        findings.push({ rule: "repo-mismatch", severity: "medium", file: "package.json", message: "npm package repository differs from the registry entry's repository" });
+      }
+      // Direct dependencies: resolve, flag install scripts, and check package + deps against OSV.
+      const deps = await resolveNpmDeps(info.dependencies ?? {});
+      for (const d of deps.filter((d) => d.hasInstallScript)) {
+        findings.push({ rule: "dependency-install-script", severity: "medium", file: "package.json", message: `Dependency ${d.name}@${d.version} runs install scripts` });
+      }
+      const unresolved = deps.filter((d) => !d.version).length;
+      if (deps.length) notes.push(`${deps.length} direct dependencies checked for install scripts and known vulnerabilities${unresolved ? ` (${unresolved} could not be resolved)` : ""}; transitive dependencies are not checked.`);
+      const osv = await osvFindings([
+        { ecosystem: "npm", name: info.name, version: info.version, via: "package.json" },
+        ...deps.filter((d) => d.version).map((d) => ({ ecosystem: "npm" as const, name: d.name, version: d.version!, via: `dependency ${d.name}` })),
+      ]);
+      findings.push(...osv.findings);
+      if (osv.error) notes.push(osv.error);
+
+      const tar = await npmTarballFiles(info.dist.tarball);
+      files = tar.files.filter((f) => !f.path.includes("node_modules/"));
+      skipped = tar.skipped;
+      const scanned = scanFiles(files)
+        .filter((f) => !(f.rule === "package-install-script" && f.file === "package.json")) // reported above, precisely
+        .map(adjustForPackage);
+      findings.push(...scanned);
+      plan = npmPlan(entry, pkg, info.version);
+    } else if (pkg.registryType === "pypi") {
+      const info = await pypiVersion(pkg.identifier, pkg.version);
+      pin = info.version;
+      contentHash = `pypi:${pkg.identifier}==${info.version}`;
+      if (info.yanked) findings.push({ rule: "yanked", severity: "medium", file: "pypi", message: "This PyPI release was yanked" });
+      if (info.publishedAt && Date.now() - Date.parse(info.publishedAt) < 7 * 86_400_000) notes.push(`Version ${info.version} was published less than 7 days ago.`);
+      const osv = await osvFindings([{ ecosystem: "PyPI", name: pkg.identifier, version: info.version, via: "pypi" }]);
+      findings.push(...osv.findings);
+      if (osv.error) notes.push(osv.error);
+      if (info.dist) {
+        try {
+          const unpacked = await pypiFiles(info.dist);
+          files = unpacked.files;
+          skipped = unpacked.skipped;
+          findings.push(...scanFiles(files).map(adjustForPackage));
+          notes.push(`Scanned the ${info.dist.kind}; Python dependencies are not checked.`);
+        } catch (e) {
+          reviewReasons.push(`Could not scan the PyPI distribution: ${sanitize((e as Error).message, 120)}`);
+        }
+      } else {
+        reviewReasons.push("No PyPI distribution file to scan.");
+      }
+      plan = pypiPlan(entry, pkg, info.version);
+    } else if (pkg.registryType === "oci") {
+      pin = pkg.version ?? entry.version;
+      contentHash = `oci:${pkg.identifier}:${pin}`;
+      reviewReasons.push("Container image contents are not scanned. Prefer images pinned by digest from a publisher you trust.");
+      plan = ociPlan(entry, pkg, pin);
+    } else {
+      reviewReasons.push(`Package type "${sanitize(pkg.registryType, 20)}" is not supported for scanning.`);
+    }
+  } else if (remote) {
+    const res = await remoteVet(entry, remote, opts.probeRemote !== false);
+    findings.push(...res.findings);
+    reviewReasons.push(...res.reviewReasons);
+    files = res.files;
+    contentHash = res.contentHash;
+    plan = res.plan;
+  } else {
+    throw new Error(`Registry entry ${name} has neither packages nor remotes`);
+  }
+
+  const provenance: Provenance = await repoProvenanceFor(entry);
+  provenance.notes.push(...notes);
+
+  const reviewFiles = files
+    .filter((f) => REVIEW_EXT.test(f.path) && !SKIP_DIRS.test(f.path) && !/\.min\.js$|\.map$/.test(f.path))
+    .sort((a, b) => priority(a.path) - priority(b.path));
+  const llm = files.length
+    ? await llmReview({ kind: "mcp", name: entry.name, description: entry.description ?? "", files: reviewFiles })
+    : { status: "skipped" as const, reason: "No source or tool descriptions available to review." };
+
+  const { verdict, risk, reasons } = decide({ staticFindings: findings, llm, partnerAudits: [], hasCode, reviewReasons });
+
+  const result: VetResult = {
+    kind: "mcp",
+    id: entry.name,
+    source: pkg && !useRemote ? `${pkg.registryType}:${pkg.identifier}` : `remote:${remote?.url ?? ""}`,
+    path: "",
+    sha: pin,
+    contentHash: contentHash || "sha256:" + createHash("sha256").update(JSON.stringify(entry)).digest("hex"),
+    name: sanitize(entry.name, 120),
+    description: sanitize(entry.description, 600),
+    verdict,
+    risk,
+    reasons,
+    staticFindings: [...findings, ...(llm.findings ?? [])],
+    llm: { ...llm, findings: undefined },
+    partnerAudits: [],
+    provenance,
+    files: files.slice(0, 200).map((f) => ({ path: f.path, size: f.content.length, executable: f.executable })),
+    skipped,
+    registryVersion: entry.version,
+    mcpInstall: plan,
+    vettedAt: new Date().toISOString(),
+  };
+  await saveVet(result);
+  return result;
+}
+
+async function remoteVet(entry: McpServerEntry, remote: McpRemote, probe: boolean) {
+  const findings: Finding[] = [];
+  const reviewReasons = ["Remote server: its behavior and tool descriptions can change after vetting without a new version."];
+  let files: { path: string; content: Buffer; executable: boolean }[] = [];
+  let contentHash = "";
+
+  if (!remote.url.startsWith("https://")) {
+    findings.push({ rule: "insecure-transport", severity: "high", file: "registry", message: "Remote server does not use https" });
+  }
+  if (probe) {
+    const res = await probeRemote(remote.url, remote.type);
+    if (res.status === "ok") {
+      // Each tool description is instruction text the agent will read: scan it like markdown.
+      files = res.tools.map((t) => ({
+        path: `tools/${t.name.replace(/[^\w.-]/g, "_")}.md`,
+        content: Buffer.from(`# ${t.name}\n\n${t.description}\n\n${JSON.stringify(t.inputSchema ?? {}, null, 1)}`),
+        executable: false,
+      }));
+      findings.push(...scanFiles(files));
+      contentHash = "sha256:" + createHash("sha256").update(JSON.stringify(res.tools)).digest("hex");
+      if (res.tools.length > 60) findings.push({ rule: "many-tools", severity: "low", file: "tools", message: `Exposes ${res.tools.length} tools (context cost)` });
+    } else {
+      reviewReasons.push(`Tool descriptions not inspected: ${res.reason}`);
+    }
+  } else {
+    reviewReasons.push("Tool descriptions not inspected (probe disabled).");
+  }
+
+  const headers = (remote.headers ?? []).map((h) => ({ name: sanitize(h.name, 80), secret: !!h.isSecret, description: sanitize(h.description, 200) }));
+  const envName = (h: string) => `${serverName(entry).toUpperCase().replace(/[^A-Z0-9]/g, "_")}_${h.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
+  const plan: McpInstallPlan = {
+    serverName: serverName(entry),
+    config: {
+      type: remote.type === "sse" ? "sse" : "http",
+      url: remote.url,
+      ...(headers.length ? { headers: Object.fromEntries(headers.map((h) => [h.name, `\${${envName(h.name)}}`])) } : {}),
+    },
+    requiredEnv: headers.map((h) => ({ name: envName(h.name), secret: h.secret, description: `Value for header ${h.name}. ${h.description}` })),
+  };
+  return { findings, reviewReasons, files, contentHash, plan };
+}
+
+/**
+ * In an MCP *package*, markdown is human documentation that the agent never
+ * loads (unlike a skill, whose markdown is the agent's instructions), so doc
+ * findings are capped. What reaches the agent is the tool descriptions in code,
+ * which keep full severity.
+ */
+export function adjustForPackage(f: Finding): Finding {
+  if (/\.(md|mdx|markdown|txt)$/i.test(f.file) || /^(tests?|__tests__|docs?|examples?)\//.test(f.file)) return capFinding(f, "package documentation or tests");
+  // API-wrapper servers routinely read a token and call an API; keep it visible, not blocking.
+  if (f.rule === "possible-exfiltration") {
+    return { ...f, severity: "medium", message: `${f.message} (common for API servers; check the destination)` };
+  }
+  return f;
+}
+
+function pickPackage(pkgs: McpPackage[]): McpPackage | undefined {
+  return pkgs.find((p) => p.registryType === "npm") ?? pkgs.find((p) => p.registryType === "pypi") ?? pkgs.find((p) => p.registryType === "oci") ?? pkgs[0];
+}
+
+function envPlan(pkg: McpPackage) {
+  const req = (pkg.environmentVariables ?? []).map((e) => ({ name: sanitize(e.name, 80), secret: !!e.isSecret, description: sanitize(e.description, 200) }));
+  const env = Object.fromEntries(req.filter((e) => /^[A-Z_][A-Z0-9_]*$/i.test(e.name)).map((e) => [e.name, `\${${e.name}}`]));
+  return { req, env };
+}
+
+function npmPlan(entry: McpServerEntry, pkg: McpPackage, version: string): McpInstallPlan {
+  const { req, env } = envPlan(pkg);
+  return {
+    serverName: serverName(entry),
+    config: { command: "npx", args: ["-y", `${pkg.identifier}@${version}`], ...(Object.keys(env).length ? { env } : {}) },
+    requiredEnv: req,
+  };
+}
+
+function pypiPlan(entry: McpServerEntry, pkg: McpPackage, version: string): McpInstallPlan {
+  const { req, env } = envPlan(pkg);
+  return {
+    serverName: serverName(entry),
+    config: { command: "uvx", args: [`${pkg.identifier}==${version}`], ...(Object.keys(env).length ? { env } : {}) },
+    requiredEnv: req,
+  };
+}
+
+function ociPlan(entry: McpServerEntry, pkg: McpPackage, tag: string): McpInstallPlan {
+  const { req, env } = envPlan(pkg);
+  const image = pkg.identifier.includes(":") || pkg.identifier.includes("@") ? pkg.identifier : `${pkg.identifier}:${tag}`;
+  return {
+    serverName: serverName(entry),
+    config: {
+      command: "docker",
+      args: ["run", "-i", "--rm", ...Object.keys(env).flatMap((k) => ["-e", k]), image],
+      ...(Object.keys(env).length ? { env } : {}),
+    },
+    requiredEnv: req,
+  };
+}
+
+export function serverName(entry: { name: string }): string {
+  const last = entry.name.split("/").pop() ?? entry.name;
+  return last.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 60) || "mcp-server";
+}
+
+function namespaceNotes(entry: McpServerEntry): string[] {
+  const [ns] = entry.name.split("/");
+  if (!ns) return [];
+  if (/^io\.github\./.test(ns)) return [`Registry namespace ${sanitize(ns, 80)} is tied to a GitHub account.`];
+  return [`Registry namespace ${sanitize(ns, 80)} is tied to a domain (reverse-DNS).`];
+}
+
+async function repoProvenanceFor(entry: McpServerEntry): Promise<Provenance> {
+  const m = entry.repository?.url?.match(/github\.com\/([^/]+)\/([^/#?]+?)(\.git)?(?:[/#?]|$)/);
+  if (!m) return { notes: entry.repository?.url ? [] : ["No source repository listed."] };
+  return repoProvenance(m[1]!, m[2]!);
+}
+
+function normalizeRepo(u: string): string {
+  return u.toLowerCase().replace(/^git\+/, "").replace(/^git:\/\//, "https://").replace(/\.git$/, "").replace(/\/$/, "").replace(/^ssh:\/\/git@/, "https://");
+}
+
+function priority(p: string): number {
+  if (p === "package.json") return 0;
+  if (/readme/i.test(p)) return 1;
+  if (/(^|\/)(src|lib|dist|build)\/.*(tool|index|server)/i.test(p)) return 2;
+  if (/\.(m?[jt]s|cjs|py)$/.test(p)) return 3;
+  return 4;
+}

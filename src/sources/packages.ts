@@ -1,0 +1,230 @@
+import { gunzipSync, inflateRawSync } from "node:zlib";
+import semver from "semver";
+import { getBytes, getJson } from "./http.js";
+
+/**
+ * Package-registry lookups for MCP servers distributed as packages.
+ * Tarballs are read in memory (never written to disk, never executed).
+ */
+
+export interface NpmVersionInfo {
+  name: string;
+  version: string;
+  scripts?: Record<string, string>;
+  repository?: { url?: string } | string;
+  deprecated?: string;
+  bin?: Record<string, string> | string;
+  dependencies?: Record<string, string>;
+  dist: { tarball: string; integrity?: string; unpackedSize?: number; attestations?: unknown };
+  _npmUser?: { name: string };
+  maintainers?: { name: string }[];
+}
+
+export async function npmVersion(pkg: string, version?: string): Promise<{ info: NpmVersionInfo; publishedAt?: string; latest?: string }> {
+  const enc = pkg.startsWith("@") ? "@" + encodeURIComponent(pkg.slice(1)) : encodeURIComponent(pkg);
+  const doc = await getJson<{
+    "dist-tags": Record<string, string>;
+    versions: Record<string, NpmVersionInfo>;
+    time?: Record<string, string>;
+  }>(`https://registry.npmjs.org/${enc}`);
+  const v = version ?? doc["dist-tags"].latest;
+  const info = v ? doc.versions[v] : undefined;
+  if (!info) throw new Error(`npm package ${pkg}@${version ?? "latest"} not found`);
+  return { info, publishedAt: doc.time?.[info.version], latest: doc["dist-tags"].latest };
+}
+
+export async function npmWeeklyDownloads(pkg: string): Promise<number | undefined> {
+  try {
+    const d = await getJson<{ downloads: number }>(`https://api.npmjs.org/downloads/point/last-week/${pkg}`, {}, 5000);
+    return d.downloads;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface TarFile {
+  path: string;
+  content: Buffer;
+  executable: boolean;
+}
+
+/** Download an npm tarball and return its regular files (bounded). */
+export async function npmTarballFiles(url: string, maxBytes = 8_000_000): Promise<{ files: TarFile[]; skipped: { path: string; reason: string }[] }> {
+  const gz = await getBytes(url, {}, maxBytes, 30000);
+  return readTar(gunzipSync(gz, { maxOutputLength: 50_000_000 }));
+}
+
+/** Minimal ustar/pax reader. Only regular files are returned; links and devices are reported. */
+export function readTar(
+  buf: Buffer,
+  limits = { maxFiles: 2000, maxFileBytes: 1_000_000 },
+  /** Strip the archive's first path component (sdists use "<name>-<version>/"). */
+  stripFirst = false,
+): { files: TarFile[]; skipped: { path: string; reason: string }[] } {
+  const files: TarFile[] = [];
+  const skipped: { path: string; reason: string }[] = [];
+  let off = 0;
+  let paxPath: string | undefined;
+  while (off + 512 <= buf.length) {
+    const h = buf.subarray(off, off + 512);
+    if (h.every((b) => b === 0)) break;
+    const str = (s: number, l: number) => h.subarray(s, s + l).toString("utf8").replace(/\0.*$/s, "");
+    let name = str(0, 100);
+    const prefix = str(345, 155);
+    if (prefix) name = `${prefix}/${name}`;
+    const size = parseInt(str(124, 12).trim() || "0", 8);
+    const mode = parseInt(str(100, 8).trim() || "0", 8);
+    const type = String.fromCharCode(h[156] || 48);
+    const dataStart = off + 512;
+    const data = buf.subarray(dataStart, dataStart + size);
+    off = dataStart + Math.ceil(size / 512) * 512;
+
+    if (type === "x") {
+      const m = data.toString("utf8").match(/\d+ path=([^\n]*)\n/);
+      paxPath = m?.[1];
+      continue;
+    }
+    if (type === "g") continue;
+    let path = (paxPath ?? name).replace(/^\.\//, "");
+    path = stripFirst ? path.replace(/^[^/]+\//, "") : path.replace(/^package\//, "");
+    paxPath = undefined;
+
+    if (type === "5") continue; // directory
+    if (type !== "0" && type !== "\0" && type !== "7") {
+      skipped.push({ path, reason: `non-regular tar entry (type ${type})` });
+      continue;
+    }
+    if (path.split("/").includes("..") || path.startsWith("/")) {
+      skipped.push({ path, reason: "path traversal in archive" });
+      continue;
+    }
+    if (files.length >= limits.maxFiles) {
+      skipped.push({ path, reason: "file count limit" });
+      continue;
+    }
+    if (size > limits.maxFileBytes) {
+      skipped.push({ path, reason: `file larger than ${limits.maxFileBytes} bytes` });
+      continue;
+    }
+    files.push({ path, content: Buffer.from(data), executable: (mode & 0o111) !== 0 });
+  }
+  return { files, skipped };
+}
+
+export interface PypiInfo {
+  version: string;
+  /** Distribution file to scan: sdist preferred, else a wheel. */
+  dist?: { url: string; kind: "sdist" | "wheel"; size: number };
+  publishedAt?: string;
+  homePage?: string;
+  projectUrls?: Record<string, string>;
+  yanked?: boolean;
+}
+
+export async function pypiVersion(pkg: string, version?: string): Promise<PypiInfo> {
+  const url = version
+    ? `https://pypi.org/pypi/${encodeURIComponent(pkg)}/${encodeURIComponent(version)}/json`
+    : `https://pypi.org/pypi/${encodeURIComponent(pkg)}/json`;
+  const d = await getJson<{
+    info: { version: string; home_page?: string; project_urls?: Record<string, string>; yanked?: boolean };
+    urls: { upload_time_iso_8601?: string; packagetype: string; url: string; size: number; filename: string }[];
+  }>(url);
+  const sdist = d.urls.find((u) => u.packagetype === "sdist" && /\.tar\.gz$/.test(u.filename));
+  const wheel = d.urls.find((u) => u.packagetype === "bdist_wheel" && /-none-any\.whl$/.test(u.filename)) ?? d.urls.find((u) => u.packagetype === "bdist_wheel");
+  const pick = sdist ? { url: sdist.url, kind: "sdist" as const, size: sdist.size } : wheel ? { url: wheel.url, kind: "wheel" as const, size: wheel.size } : undefined;
+  return {
+    version: d.info.version,
+    dist: pick,
+    publishedAt: d.urls[0]?.upload_time_iso_8601,
+    homePage: d.info.home_page,
+    projectUrls: d.info.project_urls,
+    yanked: d.info.yanked,
+  };
+}
+
+/** Download and unpack a PyPI distribution in memory (sdist .tar.gz or wheel .zip). */
+export async function pypiFiles(dist: { url: string; kind: "sdist" | "wheel" }, maxBytes = 8_000_000) {
+  if (!dist.url.startsWith("https://files.pythonhosted.org/")) throw new Error("Unexpected PyPI download host");
+  const buf = await getBytes(dist.url, {}, maxBytes, 30000);
+  return dist.kind === "sdist" ? readTar(gunzipSync(buf, { maxOutputLength: 50_000_000 }), undefined, true) : readZip(buf);
+}
+
+/** Minimal ZIP reader (stored + deflate). Encrypted, zip64 and traversal entries are skipped and reported. */
+export function readZip(buf: Buffer, limits = { maxFiles: 2000, maxFileBytes: 1_000_000 }): { files: TarFile[]; skipped: { path: string; reason: string }[] } {
+  const files: TarFile[] = [];
+  const skipped: { path: string; reason: string }[] = [];
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65_557); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error("Not a zip archive");
+  const count = buf.readUInt16LE(eocd + 10);
+  let off = buf.readUInt32LE(eocd + 16);
+  for (let n = 0; n < count && off + 46 <= buf.length; n++) {
+    if (buf.readUInt32LE(off) !== 0x02014b50) break;
+    const flags = buf.readUInt16LE(off + 8);
+    const method = buf.readUInt16LE(off + 10);
+    const csize = buf.readUInt32LE(off + 20);
+    const usize = buf.readUInt32LE(off + 24);
+    const nameLen = buf.readUInt16LE(off + 28);
+    const extraLen = buf.readUInt16LE(off + 30);
+    const commentLen = buf.readUInt16LE(off + 32);
+    const extAttr = buf.readUInt32LE(off + 38);
+    const local = buf.readUInt32LE(off + 42);
+    const path = buf.subarray(off + 46, off + 46 + nameLen).toString("utf8");
+    off += 46 + nameLen + extraLen + commentLen;
+
+    if (path.endsWith("/")) continue;
+    if (path.split("/").includes("..") || path.startsWith("/")) skipped.push({ path, reason: "path traversal in archive" });
+    else if (flags & 1) skipped.push({ path, reason: "encrypted entry" });
+    else if (csize === 0xffffffff || usize === 0xffffffff) skipped.push({ path, reason: "zip64 entry not supported" });
+    else if (files.length >= limits.maxFiles) skipped.push({ path, reason: "file count limit" });
+    else if (usize > limits.maxFileBytes) skipped.push({ path, reason: `file larger than ${limits.maxFileBytes} bytes` });
+    else if (method !== 0 && method !== 8) skipped.push({ path, reason: `unsupported compression ${method}` });
+    else {
+      const lname = buf.readUInt16LE(local + 26);
+      const lextra = buf.readUInt16LE(local + 28);
+      const start = local + 30 + lname + lextra;
+      const raw = buf.subarray(start, start + csize);
+      const content = method === 0 ? Buffer.from(raw) : inflateRawSync(raw, { maxOutputLength: limits.maxFileBytes + 1 });
+      files.push({ path, content, executable: ((extAttr >>> 16) & 0o111) !== 0 });
+    }
+  }
+  return { files, skipped };
+}
+
+export interface ResolvedDep {
+  name: string;
+  range: string;
+  version?: string;
+  hasInstallScript?: boolean;
+}
+
+/**
+ * Resolve direct dependencies to the versions npm would pick today, using the
+ * abbreviated packument (which also says whether a version has install scripts).
+ * Transitive dependencies are not resolved.
+ */
+export async function resolveNpmDeps(deps: Record<string, string>, max = 60): Promise<ResolvedDep[]> {
+  const entries = Object.entries(deps).slice(0, max);
+  return Promise.all(
+    entries.map(async ([name, range]) => {
+      try {
+        const enc = name.startsWith("@") ? "@" + encodeURIComponent(name.slice(1)) : encodeURIComponent(name);
+        const doc = await getJson<{ "dist-tags": Record<string, string>; versions: Record<string, { hasInstallScript?: boolean }> }>(
+          `https://registry.npmjs.org/${enc}`,
+          { headers: { accept: "application/vnd.npm.install-v1+json" } },
+          10000,
+        );
+        const latest = doc["dist-tags"].latest;
+        const version = latest && semver.satisfies(latest, range) ? latest : semver.maxSatisfying(Object.keys(doc.versions), range) ?? undefined;
+        return { name, range, version, hasInstallScript: version ? Boolean(doc.versions[version]?.hasInstallScript) : undefined };
+      } catch {
+        return { name, range };
+      }
+    }),
+  );
+}
