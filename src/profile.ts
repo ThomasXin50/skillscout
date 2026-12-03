@@ -8,12 +8,13 @@ import { mcpConfigFile } from "./mcpConfig.js";
 
 /**
  * Builds a picture of what a project uses, entirely locally. Only the
- * resulting technology tags (e.g. "nextjs", "prisma") are ever sent to
- * search services; file contents, paths, and project names are not.
+ * resulting technology tags (e.g. "nextjs", "prisma") and the name of the main
+ * language are ever sent to search services; file contents, paths, and project names are not.
  */
 
 export interface Signal {
   tag: string;
+  /** The first place the tag was seen. */
   evidence: string;
 }
 
@@ -27,6 +28,8 @@ export interface InstalledItem {
 }
 
 export interface ContextCost {
+  /** What the numbers cover: skills bundled inside plugins are not counted. */
+  covers: "standalone skills only";
   skills: number;
   skillDescriptionChars: number;
   approxTokens: number;
@@ -58,7 +61,7 @@ export function contextCost(installed: InstalledItem[]): ContextCost {
       : mcpServers > 8
         ? `${mcpServers} project MCP servers; each adds its tool definitions to context.`
         : undefined;
-  return { skills: skills.length, skillDescriptionChars: chars, approxTokens, mcpServers, ...(warning ? { warning } : {}) };
+  return { covers: "standalone skills only", skills: skills.length, skillDescriptionChars: chars, approxTokens, mcpServers, ...(warning ? { warning } : {}) };
 }
 
 const JS_DEPS: Record<string, string> = {
@@ -68,17 +71,20 @@ const JS_DEPS: Record<string, string> = {
   prisma: "prisma", "@prisma/client": "prisma", "drizzle-orm": "drizzle", mongoose: "mongodb", typeorm: "typeorm",
   pg: "postgres", "@neondatabase/serverless": "neon", "@supabase/supabase-js": "supabase", firebase: "firebase",
   convex: "convex", redis: "redis", ioredis: "redis", "@upstash/redis": "redis",
-  stripe: "stripe", "@clerk/nextjs": "clerk", "next-auth": "auth", "better-auth": "auth", "@auth/core": "auth",
+  stripe: "stripe", "@clerk/nextjs": "clerk", auth0: "auth0", "@auth0/nextjs-auth0": "auth0", "aws-cdk-lib": "aws", "aws-sdk": "aws",
+  "@shopify/shopify-api": "shopify", "@shopify/shopify-app-remix": "shopify", "next-auth": "auth", "better-auth": "auth", "@auth/core": "auth",
   tailwindcss: "tailwind", "@shadcn/ui": "shadcn", "framer-motion": "animation", motion: "animation",
   vitest: "vitest", jest: "jest", "@playwright/test": "playwright", playwright: "playwright", cypress: "cypress",
   "@testing-library/react": "testing-library", storybook: "storybook", "@storybook/react": "storybook",
   ai: "ai-sdk", "@anthropic-ai/sdk": "claude-api", openai: "openai", langchain: "langchain", "@langchain/core": "langchain",
   "@modelcontextprotocol/sdk": "mcp", three: "threejs", "react-native": "react-native", expo: "expo",
-  electron: "electron", "@tauri-apps/api": "tauri", graphql: "graphql", "@trpc/server": "trpc", zod: "zod",
-  vite: "vite", turbo: "turborepo", nx: "nx", "@biomejs/biome": "biome", eslint: "eslint",
+  electron: "electron", "@tauri-apps/api": "tauri", graphql: "graphql", "@trpc/server": "trpc",
+  turbo: "turborepo", nx: "nx", "@biomejs/biome": "biome",
   "@vercel/functions": "vercel", wrangler: "cloudflare-workers", "@cloudflare/workers-types": "cloudflare-workers",
   "@sentry/node": "sentry", "@sentry/nextjs": "sentry", posthog: "posthog", "posthog-js": "posthog", remotion: "remotion",
 };
+
+const PREFIX_DEPS: [string, string][] = [["@storybook/", "storybook"], ["@radix-ui/", "radix-ui"], ["@aws-sdk/", "aws"], ["@shopify/", "shopify"]];
 
 const PY_DEPS: Record<string, string> = {
   django: "django", fastapi: "fastapi", flask: "flask", torch: "pytorch", tensorflow: "tensorflow", jax: "jax",
@@ -86,6 +92,7 @@ const PY_DEPS: Record<string, string> = {
   anthropic: "claude-api", openai: "openai", pytest: "pytest", sqlalchemy: "sqlalchemy", alembic: "alembic",
   streamlit: "streamlit", pydantic: "pydantic", celery: "celery", mcp: "mcp", playwright: "playwright",
   transformers: "huggingface", "llama-index": "llamaindex", dbt: "dbt", "dbt-core": "dbt", airflow: "airflow",
+  boto3: "aws", "auth0-python": "auth0",
 };
 
 const FILE_SIGNALS: [RegExp, string][] = [
@@ -95,8 +102,25 @@ const FILE_SIGNALS: [RegExp, string][] = [
   [/^Chart\.yaml$/, "helm"], [/^vercel\.(json|ts)$/, "vercel"], [/^wrangler\.(toml|jsonc?)$/, "cloudflare-workers"],
   [/^netlify\.toml$/, "netlify"], [/^fly\.toml$/, "fly-io"], [/^schema\.prisma$/, "prisma"], [/^\.mcp\.json$/, "mcp"],
   [/^manage\.py$/, "django"], [/^artisan$/, "laravel"], [/^config\.ru$/, "rails"], [/^\.github$/, "github-actions"],
-  [/^supabase$/, "supabase"], [/^k8s|kubernetes$/, "kubernetes"], [/^dbt_project\.yml$/, "dbt"], [/^Makefile$/, "make"],
+  [/^supabase$/, "supabase"], [/^(k8s|kubernetes)$/, "kubernetes"], [/^dbt_project\.yml$/, "dbt"],
+  [/^project\.godot$/, "godot"], [/^ProjectVersion\.txt$/, "unity"], [/^AndroidManifest\.xml$/, "android"],
+  [/^Podfile$|\.xcodeproj$/, "ios"], [/^mix\.exs$/, "elixir"], [/^(cdk\.json|serverless\.ya?ml)$/, "aws"],
+  [/^wp-config\.php$/, "wordpress"], [/^shopify\.app\.toml$/, "shopify"],
 ];
+
+/** Every tag the profiler can emit (kept in step with relevance.ts by a test). */
+export const PROFILER_TAGS: ReadonlySet<string> = new Set([
+  ...Object.values(JS_DEPS), ...Object.values(PY_DEPS), ...FILE_SIGNALS.map(([, tag]) => tag), "storybook", "radix-ui", "aws", "shopify",
+]);
+
+/** Deployment and tooling tags: searched after what the code itself depends on. */
+const INFRA = new Set(["docker", "docker-compose", "github-actions", "kubernetes", "helm", "terraform", "vercel", "netlify", "fly-io"]);
+/** Tags that already say what kind of project this is, so the bare language adds nothing as a query. */
+const FRAMEWORKS = new Set([
+  "nextjs", "react", "vue", "nuxt", "svelte", "sveltekit", "angular", "astro", "solid", "remix", "express", "fastify", "hono", "nestjs", "koa",
+  "react-native", "expo", "electron", "tauri", "django", "fastapi", "flask", "streamlit", "pytorch", "tensorflow", "rails", "laravel", "flutter",
+  "unity", "godot", "android", "ios", "wordpress", "shopify",
+]);
 
 const EXT_LANG: Record<string, string> = {
   ts: "TypeScript", tsx: "TypeScript", js: "JavaScript", jsx: "JavaScript", mjs: "JavaScript", py: "Python",
@@ -116,28 +140,34 @@ export async function profileProject(dir: string, client: Client = "claude"): Pr
   const langCount = new Map<string, number>();
   const manifests: string[] = [];
 
+  // Breadth-first, files before subdirectories, so root and shallow manifests are always
+  // seen before the entry budget runs out in a large monorepo.
   let seen = 0;
-  async function walk(d: string, depth: number) {
-    if (depth > 6 || seen > 8000) return;
-    const entries = await readdir(d, { withFileTypes: true }).catch(() => []);
-    for (const e of entries) {
-      if (seen++ > 8000) return;
-      const rel = join(d, e.name).slice(root.length + 1);
-      if (e.isDirectory()) {
-        if (SKIP.has(e.name) || (e.name.startsWith(".") && e.name !== ".github")) continue;
-        for (const [re, tag] of FILE_SIGNALS) if (re.test(e.name)) signals.push({ tag, evidence: rel + "/" });
-        await walk(join(d, e.name), depth + 1);
-        continue;
+  let level = [root];
+  for (let depth = 0; depth <= 6 && level.length && seen <= 8000; depth++) {
+    const next: string[] = [];
+    for (const d of level) {
+      if (seen > 8000) break;
+      const entries = await readdir(d, { withFileTypes: true }).catch(() => []);
+      for (const e of entries) {
+        if (seen++ > 8000) break;
+        const rel = join(d, e.name).slice(root.length + 1);
+        if (e.isDirectory()) {
+          if (SKIP.has(e.name) || (e.name.startsWith(".") && e.name !== ".github")) continue;
+          for (const [re, tag] of FILE_SIGNALS) if (re.test(e.name)) signals.push({ tag, evidence: rel + "/" });
+          next.push(join(d, e.name));
+          continue;
+        }
+        if (!e.isFile()) continue;
+        for (const [re, tag] of FILE_SIGNALS) if (re.test(e.name)) signals.push({ tag, evidence: rel });
+        if (/^(package\.json|pyproject\.toml|requirements[\w-]*\.txt|Pipfile)$/.test(e.name)) manifests.push(join(d, e.name));
+        const ext = e.name.split(".").pop()?.toLowerCase() ?? "";
+        const lang = EXT_LANG[ext];
+        if (lang) langCount.set(lang, (langCount.get(lang) ?? 0) + 1);
       }
-      if (!e.isFile()) continue;
-      for (const [re, tag] of FILE_SIGNALS) if (re.test(e.name)) signals.push({ tag, evidence: rel });
-      if (/^(package\.json|pyproject\.toml|requirements[\w-]*\.txt|Pipfile)$/.test(e.name)) manifests.push(join(d, e.name));
-      const ext = e.name.split(".").pop()?.toLowerCase() ?? "";
-      const lang = EXT_LANG[ext];
-      if (lang) langCount.set(lang, (langCount.get(lang) ?? 0) + 1);
     }
+    level = next;
   }
-  await walk(root, 0);
 
   for (const m of manifests.slice(0, 30)) {
     const rel = m.slice(root.length + 1);
@@ -147,7 +177,7 @@ export async function profileProject(dir: string, client: Client = "claude"): Pr
         const pj = JSON.parse(text) as Record<string, Record<string, string> | undefined>;
         const deps = { ...pj.dependencies, ...pj.devDependencies, ...pj.peerDependencies };
         for (const name of Object.keys(deps)) {
-          const tag = JS_DEPS[name] ?? (name.startsWith("@storybook/") ? "storybook" : name.startsWith("@radix-ui/") ? "radix-ui" : undefined);
+          const tag = JS_DEPS[name] ?? PREFIX_DEPS.find(([prefix]) => name.startsWith(prefix))?.[1];
           if (tag) signals.push({ tag, evidence: `${rel}: ${name}` });
         }
       } catch {
@@ -161,7 +191,10 @@ export async function profileProject(dir: string, client: Client = "claude"): Pr
     }
   }
 
-  const tags = [...new Set(signals.map((s) => s.tag))];
+  // Strongest evidence first, and what the code depends on before how it is deployed.
+  const count = new Map<string, number>();
+  for (const s of signals) count.set(s.tag, (count.get(s.tag) ?? 0) + 1);
+  const tags = [...count.keys()].sort((a, b) => Number(INFRA.has(a)) - Number(INFRA.has(b)) || count.get(b)! - count.get(a)!);
   const languages = [...langCount.entries()].sort((a, b) => b[1] - a[1]).map(([name, files]) => ({ name, files }));
   const installed = await installedItems(root, client);
 
@@ -169,31 +202,23 @@ export async function profileProject(dir: string, client: Client = "claude"): Pr
     root,
     languages: languages.slice(0, 10),
     tags,
-    signals: dedupeSignals(signals).slice(0, 80),
-    suggestedQueries: suggestQueries(tags, languages.map((l) => l.name)),
+    signals: tags.map((tag) => signals.find((s) => s.tag === tag)!).slice(0, 80),
+    suggestedQueries: suggestQueries(tags, languages[0]?.name),
     installed,
     contextCost: contextCost(installed),
   };
 }
 
-function suggestQueries(tags: string[], languages: string[]): string[] {
+function suggestQueries(tags: string[], mainLanguage?: string): string[] {
   const q = new Set<string>();
-  for (const t of tags) if (!["make", "zod", "vite", "eslint", "react"].includes(t)) q.add(t.replace(/-/g, " "));
-  // A few generic, high-value areas keyed off the main language.
-  const main = languages[0]?.toLowerCase();
-  if (main) q.add(`${main} testing`);
-  if (tags.includes("react") && !tags.includes("nextjs")) q.add("react");
-  return [...q].slice(0, 15);
-}
-
-function dedupeSignals(s: Signal[]): Signal[] {
-  const seen = new Set<string>();
-  return s.filter((x) => {
-    const k = x.tag + "|" + x.evidence;
-    if (seen.has(k)) return false;
-    seen.add(k);
-    return true;
-  });
+  for (const t of tags) if (t !== "react" || !tags.includes("nextjs")) q.add(t.replace(/-/g, " "));
+  const out = [...q].slice(0, 13);
+  const main = mainLanguage?.toLowerCase();
+  if (main) {
+    if (!tags.some((t) => FRAMEWORKS.has(t)) && !out.includes(main)) out.push(main);
+    out.push(`${main} testing`);
+  }
+  return out;
 }
 
 async function installedItems(root: string, client: Client): Promise<InstalledItem[]> {

@@ -59,7 +59,7 @@ export async function searchMcpRegistry(query: string, limit = 20): Promise<McpS
   const data = await getJson<{ servers: Envelope[] }>(
     `${BASE}/v0/servers?${new URLSearchParams({ search: query, limit: String(limit), version: "latest" })}`,
   );
-  return (data.servers ?? []).map(unwrap).filter((s) => s.isLatest && s.status !== "deleted");
+  return (data.servers ?? []).map(unwrap).filter((s) => s.isLatest && s.status !== "deleted" && s.status !== "deprecated");
 }
 
 /** Fetch one server by registry name, at a specific version or the latest. */

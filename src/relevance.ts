@@ -1,6 +1,6 @@
 import { parseFrontmatter } from "./fetchSkill.js";
 import { sanitize } from "./sanitize.js";
-import { getRawFile, getTree, githubToken, resolveCommit } from "./sources/github.js";
+import { getRawFile, getTree, githubToken } from "./sources/github.js";
 
 /**
  * Project-aware relevance for search candidates:
@@ -16,31 +16,45 @@ export interface ProjectContext {
   intent?: string[];
 }
 
-/** Technologies we can recognize in a description; mentioning one the project lacks is a mismatch. */
-const TECH: Record<string, string[]> = {
+/**
+ * Technologies we can recognize in a description; mentioning one the project lacks is a mismatch.
+ * Strings match case-insensitively on word boundaries. Names that are also plain English
+ * ("express", "swift", "unity") are regexes on the original text, so they only count
+ * capitalized ("Swift", not "a swift response") or qualified ("Go modules").
+ */
+export const TECH: Record<string, (string | RegExp)[]> = {
   nextjs: ["next.js", "nextjs", "next js", "app router"], react: ["react"], vue: ["vue"], nuxt: ["nuxt"], svelte: ["svelte"], sveltekit: ["sveltekit"],
-  angular: ["angular"], astro: ["astro"], remix: ["remix"], solid: ["solidjs", "solid-js"], express: ["express"], fastify: ["fastify"], hono: ["hono"],
-  nestjs: ["nestjs"], prisma: ["prisma"], drizzle: ["drizzle"], mongodb: ["mongodb", "mongoose"], postgres: ["postgres", "postgresql"],
-  supabase: ["supabase"], firebase: ["firebase"], convex: ["convex"], neon: ["neon"], redis: ["redis", "upstash"], stripe: ["stripe"],
-  clerk: ["clerk"], auth0: ["auth0"], tailwind: ["tailwind"], playwright: ["playwright"], cypress: ["cypress"], jest: ["jest"], vitest: ["vitest"],
-  "react-native": ["react native", "react-native"], expo: ["expo"], electron: ["electron"], tauri: ["tauri"], flutter: ["flutter"],
-  "cloudflare-workers": ["cloudflare", "workers", "wrangler"], vercel: ["vercel"], netlify: ["netlify"], "fly-io": ["fly.io"], aws: ["aws", "lambda"],
-  django: ["django"], fastapi: ["fastapi"], flask: ["flask"], rails: ["rails"], laravel: ["laravel"], pytorch: ["pytorch"], tensorflow: ["tensorflow"],
-  rust: ["rust", "cargo"], go: ["golang"], swift: ["swift", "swiftui"], kotlin: ["kotlin"], dotnet: [".net", "c#", "dotnet"], terraform: ["terraform"],
-  kubernetes: ["kubernetes", "k8s", "helm"], docker: ["docker"], shopify: ["shopify"], wordpress: ["wordpress"], unity: ["unity"], godot: ["godot"],
+  angular: ["angular"], astro: ["astro"], remix: [/\bRemix\b/], solid: ["solidjs", "solid-js"], express: ["express.js", "expressjs", /\bExpress\b/],
+  fastify: ["fastify"], hono: ["hono"], nestjs: ["nestjs"], prisma: ["prisma"], drizzle: ["drizzle"], mongodb: ["mongodb", "mongoose"],
+  postgres: ["postgres", "postgresql"], supabase: ["supabase"], firebase: ["firebase"], convex: ["convex"], neon: [/\bNeon\b/],
+  redis: ["redis", "upstash"], stripe: ["stripe"], clerk: ["clerk"], auth0: ["auth0"], tailwind: ["tailwind"], playwright: ["playwright"],
+  cypress: ["cypress"], jest: ["jest"], vitest: ["vitest"], "react-native": ["react native", "react-native"], expo: [/\bExpo\b/],
+  electron: ["electron"], tauri: ["tauri"], flutter: ["flutter"], "cloudflare-workers": ["cloudflare", "wrangler"], vercel: ["vercel"],
+  netlify: ["netlify"], "fly-io": ["fly.io"], aws: ["aws"], django: ["django"], fastapi: ["fastapi"], flask: ["flask"], rails: ["rails"],
+  laravel: ["laravel"], pytorch: ["pytorch"], tensorflow: ["tensorflow"], terraform: ["terraform"], docker: ["docker"],
+  kubernetes: ["kubernetes", "k8s", /\bHelm\b/], shopify: ["shopify"], wordpress: ["wordpress"], unity: ["unity3d", /\bUnity\b/], godot: ["godot"],
+  android: ["android"], ios: ["ios", "xcode"],
+  // Languages.
+  typescript: ["typescript"], javascript: ["javascript"], python: ["python"], rust: ["rust", /\bCargo\b/], kotlin: ["kotlin"],
+  go: ["golang", "goroutine", "goroutines", /\bGo (language|code|modules?|projects?|services?|apps?|applications?|backends?|programs?|packages?|tests?|testing|development|developers?|idioms|concurrency|patterns)\b/i, /\b(in|for|with|and|using|idiomatic) Go\b/],
+  swift: ["swiftui", /\bSwift\b/], dotnet: [".net", "c#", "dotnet"], java: ["java"], ruby: ["ruby"], php: ["php"], elixir: ["elixir"],
 };
 const IMPLIES: Record<string, string[]> = {
   nextjs: ["react"], remix: ["react"], "react-native": ["react"], expo: ["react", "react-native"], nuxt: ["vue"], sveltekit: ["svelte"],
-  neon: ["postgres"], supabase: ["postgres"], "cloudflare-workers": [], django: [], rails: [],
+  neon: ["postgres"], supabase: ["postgres"], "docker-compose": ["docker"], helm: ["kubernetes"], ios: ["swift"], unity: ["dotnet"],
+  typescript: ["javascript"], javascript: ["typescript"], rails: ["ruby"], laravel: ["php"], django: ["python"], fastapi: ["python"], flask: ["python"],
 };
-const LANG_TAGS: Record<string, string> = { TypeScript: "typescript", JavaScript: "javascript", Python: "python", Rust: "rust", Go: "go", Swift: "swift", Kotlin: "kotlin" };
+export const LANG_TAGS: Record<string, string> = {
+  TypeScript: "typescript", JavaScript: "javascript", Python: "python", Rust: "rust", Go: "go", Swift: "swift", Kotlin: "kotlin",
+  Java: "java", Ruby: "ruby", PHP: "php", "C#": "dotnet", Elixir: "elixir",
+};
 
 const GENERIC = new Set(["skill", "skills", "patterns", "pattern", "best", "practices", "practice", "setup", "guide", "helper", "expert", "pro", "the", "and", "for", "with", "agent", "claude", "code", "dev", "development", "tool", "tools", "mcp", "server"]);
 
 export function projectTechSet(ctx: ProjectContext, languages: string[] = []): Set<string> {
   const s = new Set(ctx.tags);
-  for (const t of ctx.tags) for (const i of IMPLIES[t] ?? []) s.add(i);
   for (const l of languages) if (LANG_TAGS[l]) s.add(LANG_TAGS[l]);
+  for (const t of [...s]) for (const i of IMPLIES[t] ?? []) s.add(i);
   return s;
 }
 
@@ -48,9 +62,15 @@ export function mentionedTech(text: string): Set<string> {
   const t = ` ${text.toLowerCase().replace(/[^a-z0-9.#+\s-]/g, " ")} `;
   const out = new Set<string>();
   for (const [tag, words] of Object.entries(TECH)) {
-    if (words.some((w) => new RegExp(`(^|[\\s-])${w.replace(/[.+#]/g, "\\$&")}($|[\\s-])`).test(t))) out.add(tag);
+    if (words.some((w) => (typeof w === "string" ? new RegExp(`(^|[\\s-])${w.replace(/[.+#]/g, "\\$&")}($|[\\s-])`).test(t) : w.test(text)))) out.add(tag);
   }
   return out;
+}
+
+/** Loose stem match, so "testing" matches "test-driven" and "tests". `text` must be lowercase. */
+export function mentions(text: string, word: string): boolean {
+  const stem = word.length > 5 ? word.slice(0, Math.max(4, word.length - 3)) : word;
+  return new RegExp(`(^|[^a-z0-9])${stem.replace(/[.+#]/g, "\\$&")}`).test(text);
 }
 
 export interface Relevance {
@@ -59,7 +79,8 @@ export interface Relevance {
 }
 
 export function relevance(name: string, description: string | undefined, project: Set<string>, intent: string[] = []): Relevance {
-  const text = `${name.replace(/[-_/]/g, " ")} ${description ?? ""}`;
+  // Names are lowercase-with-dashes; title-case them so "swift-concurrency" counts as Swift.
+  const text = `${name.replace(/[-_/]+/g, " ").replace(/\b[a-z]/g, (c) => c.toUpperCase())}. ${description ?? ""}`;
   const techs = mentionedTech(text);
   const matched = [...techs].filter((t) => project.has(t));
   const foreign = [...techs].filter((t) => !project.has(t));
@@ -69,13 +90,17 @@ export function relevance(name: string, description: string | undefined, project
     score += 2 * matched.length;
     why.push(`uses ${matched.join(", ")}`);
   }
-  // A skill about something the project does not use is probably noise, unless it also matches.
-  if (foreign.length) {
-    score -= matched.length ? 1 * foreign.length : 3 * foreign.length;
+  // Something built for technology the project does not use is probably noise. One flat
+  // penalty however many it names, and none for a broad list that includes the project's stack.
+  if (foreign.length && !(matched.length && techs.size >= 3)) {
+    score -= matched.length ? 1 : 3;
     why.push(`also targets ${foreign.join(", ")} (not detected in project)`);
   }
-  const lower = text.toLowerCase();
-  const intentHits = intent.filter((q) => q.toLowerCase().split(/\s+/).filter((w) => w.length > 2 && !GENERIC.has(w)).every((w) => lower.includes(w)));
+  const lower = text.toLowerCase().replace(/[-_/]/g, " ");
+  const intentHits = intent.filter((q) => {
+    const words = q.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1 && !GENERIC.has(w));
+    return words.length > 0 && words.filter((w) => mentions(lower, w)).length > words.length / 2;
+  });
   if (intentHits.length) {
     score += 3 * intentHits.length;
     why.push(`matches "${intentHits.join('", "')}"`);
@@ -95,40 +120,40 @@ export function topicKey(name: string): string {
 
 // ---- description fetching -------------------------------------------------
 
-const shaCache = new Map<string, Promise<string>>();
 const treeCache = new Map<string, Promise<string[]>>();
 
 /**
- * Fetch a skills.sh candidate's frontmatter description. Guesses common paths on
- * raw.githubusercontent.com first (not API rate-limited), then, with a GitHub
- * token, falls back to one tree lookup per repo.
+ * Fetch a skills.sh candidate's frontmatter description from the default branch.
+ * Descriptions only feed ranking, so nothing is pinned here and no GitHub API quota
+ * is spent: common paths are guessed on raw.githubusercontent.com, and only with a
+ * GitHub token is there a fallback of one tree lookup per repo.
  */
 export async function skillDescription(owner: string, repo: string, skill: string): Promise<string | undefined> {
   const key = `${owner}/${repo}`;
   try {
-    if (!shaCache.has(key)) shaCache.set(key, resolveCommit(owner, repo));
-    const sha = await shaCache.get(key)!;
     const guesses = [`skills/${skill}/SKILL.md`, `${skill}/SKILL.md`, `.claude/skills/${skill}/SKILL.md`, `plugins/${skill}/SKILL.md`];
     if (repo === skill) guesses.push("SKILL.md");
     for (const g of guesses) {
-      const d = await tryDescription(owner, repo, sha, g);
+      const d = await tryDescription(owner, repo, g);
       if (d !== undefined) return d;
     }
     if (!(await githubToken())) return undefined;
     if (!treeCache.has(key)) {
-      treeCache.set(key, getTree(owner, repo, sha).then((t) => t.filter((e) => e.type === "blob" && /(^|\/)SKILL\.md$/.test(e.path)).map((e) => e.path)));
+      const paths = getTree(owner, repo, "HEAD").then((t) => t.filter((e) => e.type === "blob" && /(^|\/)SKILL\.md$/.test(e.path)).map((e) => e.path));
+      treeCache.set(key, paths);
+      paths.catch(() => treeCache.delete(key)); // a failure (rate limit, network) must not stick
     }
     const paths = await treeCache.get(key)!;
     const hit = paths.find((p) => p.split("/").slice(-2, -1)[0]?.toLowerCase() === skill.toLowerCase());
-    return hit ? tryDescription(owner, repo, sha, hit) : undefined;
+    return hit ? tryDescription(owner, repo, hit) : undefined;
   } catch {
     return undefined;
   }
 }
 
-async function tryDescription(owner: string, repo: string, sha: string, path: string): Promise<string | undefined> {
+async function tryDescription(owner: string, repo: string, path: string): Promise<string | undefined> {
   try {
-    const buf = await getRawFile(owner, repo, sha, path, 200_000);
+    const buf = await getRawFile(owner, repo, "HEAD", path, 200_000);
     const fm = parseFrontmatter(buf.toString("utf8"));
     return fm.description ? sanitize(fm.description, 400) : "";
   } catch {
@@ -136,16 +161,11 @@ async function tryDescription(owner: string, repo: string, sha: string, path: st
   }
 }
 
-const pluginShaCache = new Map<string, Promise<string>>();
-
 /** A plugin candidate's manifest description (sanitized), read from the default branch. */
 export async function pluginDescription(owner: string, repo: string, path: string): Promise<string | undefined> {
-  const key = `${owner}/${repo}`;
   try {
-    if (!pluginShaCache.has(key)) pluginShaCache.set(key, shaCache.get(key) ?? resolveCommit(owner, repo));
-    const sha = await pluginShaCache.get(key)!;
     const file = `${path ? path.replace(/\/+$/, "") + "/" : ""}.claude-plugin/plugin.json`;
-    const manifest = JSON.parse((await getRawFile(owner, repo, sha, file, 100_000)).toString("utf8")) as { description?: unknown };
+    const manifest = JSON.parse((await getRawFile(owner, repo, "HEAD", file, 100_000)).toString("utf8")) as { description?: unknown };
     return typeof manifest.description === "string" ? sanitize(manifest.description, 400) : "";
   } catch {
     return undefined;

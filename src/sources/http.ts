@@ -1,4 +1,6 @@
-const UA = "skillscout/0.1";
+import { VERSION } from "../version.js";
+
+const UA = `skillscout/${VERSION}`;
 
 export class HttpError extends Error {
   constructor(

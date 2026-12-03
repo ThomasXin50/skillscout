@@ -36,7 +36,7 @@ export async function npmVersion(pkg: string, version?: string): Promise<{ info:
 
 export async function npmWeeklyDownloads(pkg: string): Promise<number | undefined> {
   try {
-    const d = await getJson<{ downloads: number }>(`https://api.npmjs.org/downloads/point/last-week/${pkg}`, {}, 5000);
+    const d = await getJson<{ downloads: number }>(`https://api.npmjs.org/downloads/point/last-week/${pkg.split("/").map(encodeURIComponent).join("/").replace(/^%40/, "@")}`, {}, 5000);
     return d.downloads;
   } catch {
     return undefined;

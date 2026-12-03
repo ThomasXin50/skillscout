@@ -55,7 +55,7 @@ function clientOf(explicit: Client | undefined): Client {
 }
 
 function ok(data: unknown) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
+  return { content: [{ type: "text" as const, text: JSON.stringify(data) }] };
 }
 function fail(e: unknown) {
   return { isError: true, content: [{ type: "text" as const, text: (e as Error).message ?? String(e) }] };
@@ -81,13 +81,17 @@ server.registerTool(
     title: "Recommend skills and MCP servers for a project",
     description:
       "Profiles the project locally (languages, frameworks, services) and searches skills.sh and the official MCP Registry for matching skills and MCP servers. " +
-      "Only technology tags are sent to search services. Returns ranked candidates (not yet vetted) with partner audit risk where available.",
+      "Only the detected technology tags, the main language's name and the extra_queries you pass are sent to search services; file contents, paths and project names are not. " +
+      "Returns ranked candidates (not yet vetted) with partner audit risk where available.",
     inputSchema: {
       project_dir: projectDir,
       kinds,
-      extra_queries: z.array(z.string()).optional().describe("Additional search terms, e.g. what the user wants to do."),
+      extra_queries: z
+        .array(z.string())
+        .optional()
+        .describe("What the user wants to do, as 2-3 word keyword queries such as 'e2e testing'. Sent verbatim to the catalogs, so no project names or private details."),
       include_github: z.boolean().optional().describe("Also run GitHub code search for SKILL.md (needs a GitHub token)."),
-      limit: z.number().int().min(1).max(50).optional().describe("Max results per kind (default 15)."),
+      limit: z.number().int().min(1).max(50).optional().describe("Max results per kind (default 8)."),
       client,
     },
     annotations: { readOnlyHint: true, openWorldHint: true },
@@ -101,9 +105,9 @@ server.registerTool(
       const { candidates, errors } = await search({
         queries: [...profile.suggestedQueries, ...(a.extra_queries ?? [])],
         kinds,
-        limit: a.limit,
+        limit: a.limit ?? 8,
         includeGithub: a.include_github,
-        exclude: profile.installed.map((i) => i.name),
+        exclude: profile.installed,
         project: { tags: profile.tags, intent: a.extra_queries, languages: profile.languages.map((l) => l.name) },
       });
       if (c !== "claude" && a.kinds?.includes("plugin")) errors.push(`Plugins are Claude Code only; skipped for ${c}.`);
@@ -113,13 +117,18 @@ server.registerTool(
         profile: {
           languages: profile.languages,
           tags: profile.tags,
-          installed: profile.installed,
+          installed: {
+            skills: profile.installed.filter((i) => i.kind === "skill").map((i) => i.name),
+            mcpServers: profile.installed.filter((i) => i.kind === "mcp").map((i) => i.name),
+          },
           contextCost: profile.contextCost,
           queriesUsed: profile.suggestedQueries,
         },
         candidates,
         errors,
-        next: "Pick the candidates that fit the user's actual work, then call vet_skill / vet_mcp_server / vet_plugin on each before suggesting installation.",
+        next: candidates.length
+          ? "Pick the candidates that fit the user's actual work, then call vet_skill / vet_mcp_server / vet_plugin on each before suggesting installation."
+          : "Nothing detected or matched; ask what the user is working on and pass extra_queries.",
       });
     } catch (e) {
       return fail(e);
@@ -149,19 +158,25 @@ server.registerTool(
   "search",
   {
     title: "Search skills and MCP servers",
-    description: "Searches skills.sh (and optionally GitHub) for skills and the official MCP Registry for MCP servers. Results are not vetted.",
+    description:
+      "Searches skills.sh (and optionally GitHub) for skills, the official MCP Registry for MCP servers and GitHub for Claude Code plugins. Queries are sent verbatim to those catalogs. Results are not vetted.",
     inputSchema: {
-      queries: z.array(z.string()).min(1).max(20),
+      queries: z.array(z.string()).min(1).max(20).describe("Short keyword queries such as 'postgres' or 'e2e testing'; no project names or private details."),
       kinds,
       include_github: z.boolean().optional(),
       limit: z.number().int().min(1).max(50).optional().describe("Max results per kind (default 15)."),
+      client,
     },
     annotations: { readOnlyHint: true, openWorldHint: true },
   },
   async (a) => {
     try {
-      const r = await search({ queries: a.queries, kinds: a.kinds, includeGithub: a.include_github, limit: a.limit });
-      return ok({ note: UNTRUSTED_NOTE, ...r });
+      const c = clientOf(a.client);
+      // Plugins only exist for Claude Code.
+      const kinds = c === "claude" ? a.kinds : (a.kinds ?? ["skill", "mcp"]).filter((k) => k !== "plugin");
+      const r = await search({ queries: a.queries, kinds, includeGithub: a.include_github, limit: a.limit });
+      if (c !== "claude" && a.kinds?.includes("plugin")) r.errors.push(`Plugins are Claude Code only; skipped for ${c}.`);
+      return ok({ note: UNTRUSTED_NOTE, client: c, ...r });
     } catch (e) {
       return fail(e);
     }
