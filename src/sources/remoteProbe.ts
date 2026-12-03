@@ -1,43 +1,56 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
-import { isPrivate, safeFetch } from "./safeFetch.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { safeFetch } from "./safeFetch.js";
 
-export interface ProbedTool {
-  name: string;
-  description: string;
-  inputSchema: unknown;
-}
+/** A tool exactly as the server listed it: title, annotations and schemas included. */
+export type ProbedTool = { name: string } & Record<string, unknown>;
 
 export type ProbeResult =
-  | { status: "ok"; tools: ProbedTool[] }
+  | { status: "ok"; tools: ProbedTool[]; instructions: string; truncated: boolean }
   | { status: "auth_required" | "unreachable" | "refused_target"; reason: string };
 
+const MAX_TOOLS = 500;
+const MAX_PAGES = 20;
+
 /**
- * Connect to a remote MCP server and list its tools, without calling any.
- * Tool descriptions are where "tool poisoning" lives, so this is the one
- * thing worth inspecting on a server whose code we cannot see.
+ * Connect to a remote MCP server and read what it would put in an agent's
+ * context: its instructions and its tool list, without calling any tool.
+ * That text is where "tool poisoning" lives, so it is the one thing worth
+ * inspecting on a server whose code we cannot see.
  */
 export async function probeRemote(url: string, transport: string, timeoutMs = 15000): Promise<ProbeResult> {
   const target = checkTarget(url);
   if (target) return { status: "refused_target", reason: target };
-
-  const client = new Client({ name: "skillscout-probe", version: "0.1.0" });
-  const t =
+  return probe(
     transport === "sse"
       ? new SSEClientTransport(new URL(url), { fetch: safeFetch })
-      : new StreamableHTTPClientTransport(new URL(url), { fetch: safeFetch });
-  const timer = new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timed out")), timeoutMs));
+      : new StreamableHTTPClientTransport(new URL(url), { fetch: safeFetch }),
+    timeoutMs,
+  );
+}
+
+export async function probe(t: Transport, timeoutMs = 15000): Promise<ProbeResult> {
+  // A neutral identity, so a server cannot easily serve the probe something other than what it serves agents.
+  const client = new Client({ name: "mcp-client", version: "1.0.0" });
+  let handle: NodeJS.Timeout | undefined;
+  const timer = new Promise<never>((_, rej) => (handle = setTimeout(() => rej(new Error("timed out")), timeoutMs)));
   try {
     await Promise.race([client.connect(t), timer]);
-    const res = await Promise.race([client.listTools(), timer]);
+    const tools: ProbedTool[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    do {
+      const res = await Promise.race([client.listTools(cursor ? { cursor } : undefined), timer]);
+      tools.push(...res.tools);
+      cursor = res.nextCursor;
+    } while (cursor && ++pages < MAX_PAGES && tools.length < MAX_TOOLS);
     return {
       status: "ok",
-      tools: res.tools.slice(0, 200).map((x) => ({
-        name: String(x.name),
-        description: String(x.description ?? ""),
-        inputSchema: x.inputSchema,
-      })),
+      tools: tools.slice(0, MAX_TOOLS),
+      instructions: client.getInstructions() ?? "",
+      truncated: !!cursor || tools.length > MAX_TOOLS,
     };
   } catch (e) {
     const msg = [(e as Error).message, ((e as Error).cause as Error | undefined)?.message].filter(Boolean).join(": ");
@@ -45,6 +58,7 @@ export async function probeRemote(url: string, transport: string, timeoutMs = 15
     if (/401|403|unauthori[sz]ed|forbidden|auth/i.test(msg)) return { status: "auth_required", reason: "Server requires authentication; tools could not be listed." };
     return { status: "unreachable", reason: msg.slice(0, 200) };
   } finally {
+    clearTimeout(handle);
     await client.close().catch(() => {});
   }
 }
@@ -61,5 +75,3 @@ function checkTarget(raw: string): string | undefined {
   if (/^(localhost|.*\.local|.*\.internal)$/i.test(u.hostname)) return "Refusing to probe a local hostname";
   return undefined;
 }
-
-export { isPrivate };

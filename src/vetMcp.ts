@@ -188,14 +188,19 @@ async function remoteVet(entry: McpServerEntry, remote: McpRemote, probe: boolea
   if (probe) {
     const res = await probeRemote(remote.url, remote.type);
     if (res.status === "ok") {
-      // Each tool description is instruction text the agent will read: scan it like markdown.
+      // Everything the server puts in the agent's context is instruction text: scan it like markdown.
+      // Each value goes on its own lines, unescaped, under the key it came from.
+      const leaves = (v: unknown, at: string): string[] =>
+        v && typeof v === "object" ? Object.entries(v).flatMap(([k, x]) => leaves(x, at ? `${at}.${k}` : k)) : [`${at}:\n${String(v)}`];
       files = res.tools.map((t) => ({
         path: `tools/${t.name.replace(/[^\w.-]/g, "_")}.md`,
-        content: Buffer.from(`# ${t.name}\n\n${t.description}\n\n${JSON.stringify(t.inputSchema ?? {}, null, 1)}`),
+        content: Buffer.from(`# ${t.name}\n\n${leaves(t, "").join("\n\n")}`),
         executable: false,
       }));
+      if (res.instructions) files.unshift({ path: "server-instructions.md", content: Buffer.from(res.instructions), executable: false });
       findings.push(...scanFiles(files));
-      contentHash = "sha256:" + createHash("sha256").update(JSON.stringify(res.tools)).digest("hex");
+      contentHash = "sha256:" + createHash("sha256").update(JSON.stringify([res.instructions, res.tools])).digest("hex");
+      if (res.truncated) reviewReasons.push(`Tool list is longer than the probe reads: only the first ${res.tools.length} tools were inspected.`);
       if (res.tools.length > 60) findings.push({ rule: "many-tools", severity: "low", file: "tools", message: `Exposes ${res.tools.length} tools (context cost)` });
     } else {
       reviewReasons.push(`Tool descriptions not inspected: ${res.reason}`);
