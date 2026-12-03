@@ -10,7 +10,7 @@
       "name": "skillscout",
       "source": "./plugin",
       "description": "Find, security-vet and pin-install Claude Code skills, MCP servers and plugins for a project.",
-      "version": "0.1.2"
+      "version": "0.2.0"
     }
   ]
 }
