@@ -360,7 +360,7 @@ export function scanFiles(files: ScanInput[]): Finding[] {
   return findings.sort((a, b) => SEVERITY_ORDER[b.severity] - SEVERITY_ORDER[a.severity]);
 }
 
-function frontmatterFindings(path: string, text: string): Finding[] {
+export function frontmatterFindings(path: string, text: string): Finding[] {
   const out: Finding[] = [];
   const fm = parseFrontmatter(text);
   if (!fm.name || !fm.description) {
