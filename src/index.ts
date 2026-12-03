@@ -242,7 +242,7 @@ server.registerTool(
 
 const gateArgs = {
   acknowledge_risk: z.boolean().optional().describe("Set only after the user has seen this item's findings and approved installing it (verdict = review)."),
-  force: z.boolean().optional().describe("Set only if the user explicitly insists on installing a BLOCKED item after reviewing its files."),
+  force: z.boolean().optional().describe("Set only if the user explicitly insists on installing a BLOCKED item after reviewing its files, or on replacing an installed skill that was edited locally or came from a different source."),
 };
 
 server.registerTool(
@@ -251,7 +251,7 @@ server.registerTool(
     title: "Install a vetted skill (pinned)",
     description:
       "Installs exactly the vetted content of a skill at the given commit into the agent's skills folder (see client), and records it in skillscout.lock.json. " +
-      "Requires a prior vet_skill for the same ref and sha. Will not overwrite skills it did not install. Ask the user before calling.",
+      "Requires a prior vet_skill for the same ref and sha. Will not overwrite skills it did not install, nor (without force) one that was edited locally or came from a different source. Ask the user before calling.",
     inputSchema: { ref: z.string(), sha: z.string().regex(/^[0-9a-f]{40}$/), scope, client, project_dir: projectDir, ...gateArgs },
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
@@ -359,7 +359,7 @@ server.registerTool(
       scope,
       client,
       project_dir: projectDir,
-      force: z.boolean().optional().describe("Also delete a skill whose files were modified after install. Only with the user's explicit OK."),
+      force: z.boolean().optional().describe("Also delete a skill whose files were modified after install, or clear a plugin's record when Claude Code fails to uninstall it. Only with the user's explicit OK."),
     },
     annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },

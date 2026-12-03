@@ -152,11 +152,11 @@ Environment:
 
 ## Files it writes
 
-- `<project>/.claude/skills/<name>/` or `~/.claude/skills/<name>/`: installed skills. It never overwrites a skill it didn't install.
+- `<project>/.claude/skills/<name>/` or `~/.claude/skills/<name>/`: installed skills. It never overwrites a skill it didn't install, and overwrites one you edited, or one from a different source, only with `force`.
 - `<project>/.mcp.json`: project MCP servers. It never replaces an entry it doesn't manage.
 - `~/.claude.json`: user-scope MCP servers. This goes through `claude mcp add-json` when the CLI is available. Otherwise the file is edited atomically, with a `.skillscout.bak` backup.
-- `~/.claude/skillscout-marketplace/`: pinned copies of installed plugins. They are installed with `claude plugin install <name> --marketplace <that dir>`.
-- `<project>/.claude/skillscout.lock.json` or `~/.claude/skillscout.lock.json`: the pins.
+- `~/.claude/skillscout-marketplace/`: pinned copies of installed plugins. They are installed with `claude plugin install <name> --marketplace <that dir>`. There is one copy per plugin, shared by every project and scope: `refs.json` in that folder lists the lockfiles that pin each plugin, a second project can install the same version but not a different one, and uninstalling keeps the copy while another lockfile still pins it.
+- `<project>/.claude/skillscout.lock.json` or `~/.claude/skillscout.lock.json`: the pins. A lockfile that can't be parsed is an error and is never overwritten.
 - For Codex and Cursor, the equivalent files are listed in the table under [Codex and Cursor](#codex-and-cursor).
 
 ## Network safety
