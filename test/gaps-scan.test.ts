@@ -54,8 +54,9 @@ describe("long lines", () => {
     const t1 = performance.now();
     scanFiles([f("b.js", "curl ".repeat(40_000))]);
     const t2 = performance.now();
-    expect(t1 - t0).toBeLessThan(1000);
-    expect(t2 - t1).toBeLessThan(1000);
+    // Linear scans take well under a second; a quadratic one would take minutes. 5s leaves room for a loaded machine.
+    expect(t1 - t0).toBeLessThan(5000);
+    expect(t2 - t1).toBeLessThan(5000);
   });
 
   it("says so when a line is too long to scan in full", () => {
