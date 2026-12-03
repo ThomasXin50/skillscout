@@ -82,6 +82,53 @@ export interface ReviewInput {
   files: { path: string; content: Buffer }[];
 }
 
+const MANIFEST_FILE = /(^|\/)(SKILL\.md|package\.json|plugin\.json|marketplace\.json|hooks\.json|\.mcp\.json|server\.json|pyproject\.toml|setup\.py)$/;
+const CODE_FILE = /\.(sh|bash|zsh|fish|py|[cm]?[jt]sx?|rb|pl|php|ps1|bat|cmd|go|rs|lua)$/i;
+const DOC_FILE = /\.(md|mdx|markdown|txt|rst)$/i;
+
+/** Lower comes first when the input budget is tight: instructions and manifests, then code, then config, then docs. */
+function reviewTier(f: { path: string; content: Buffer }): number {
+  if (MANIFEST_FILE.test(f.path)) return 0;
+  if (CODE_FILE.test(f.path) || f.content.subarray(0, 2).toString("latin1") === "#!") return 1;
+  if (!DOC_FILE.test(f.path)) return 2;
+  return 3;
+}
+
+/**
+ * Choose which files fit in the review budget. Pure, so it can be tested without a model call.
+ *
+ * A file that does not fit is left out and the rest are still considered: one
+ * large early file must not hide every file after it. Within a tier the
+ * caller's order is kept. `omitted` lists text files that were dropped for
+ * length; binaries are skipped without being listed (static rules cover them)
+ * and are in neither list.
+ */
+export function selectReviewFiles(
+  files: { path: string; content: Buffer }[],
+  maxChars: number,
+  wrap: (path: string, text: string) => string = (_p, text) => text,
+): { body: string; reviewedFiles: string[]; omitted: string[] } {
+  const ordered = files.map((f, i) => ({ f, i, tier: reviewTier(f) })).sort((a, b) => a.tier - b.tier || a.i - b.i);
+  let body = "";
+  const reviewedFiles: string[] = [];
+  const omitted: string[] = [];
+  for (const { f } of ordered) {
+    if (f.content.subarray(0, 8000).includes(0)) continue; // binaries are covered by static rules
+    if (f.content.length > maxChars * 3) {
+      omitted.push(f.path); // more than maxChars however it decodes; skip the decode
+      continue;
+    }
+    const chunk = wrap(f.path, f.content.toString("utf8"));
+    if (body.length + chunk.length > maxChars) {
+      omitted.push(f.path);
+      continue;
+    }
+    body += chunk;
+    reviewedFiles.push(f.path);
+  }
+  return { body, reviewedFiles, omitted };
+}
+
 export async function llmReview(input: ReviewInput): Promise<LlmReview> {
   if (process.env.SKILLSCOUT_LLM_REVIEW === "off") return { status: "skipped", reason: "Disabled by SKILLSCOUT_LLM_REVIEW=off." };
 
@@ -96,20 +143,8 @@ export async function llmReview(input: ReviewInput): Promise<LlmReview> {
   const open = (p: string) => `<untrusted_file_${nonce} path="${sanitize(p, 200).replace(/"/g, "'")}">`;
   const close = `</untrusted_file_${nonce}>`;
 
-  let body = "";
-  let truncated = false;
-  const reviewedFiles: string[] = [];
-  for (const f of input.files) {
-    if (f.content.subarray(0, 8000).includes(0)) continue; // binaries are covered by static rules
-    const text = f.content.toString("utf8");
-    const chunk = `${open(f.path)}\n${text}\n${close}\n`;
-    if (body.length + chunk.length > MAX_INPUT_CHARS) {
-      truncated = true;
-      break;
-    }
-    body += chunk;
-    reviewedFiles.push(f.path);
-  }
+  const { body, reviewedFiles, omitted } = selectReviewFiles(input.files, MAX_INPUT_CHARS, (path, text) => `${open(path)}\n${text}\n${close}\n`);
+  const truncated = omitted.length > 0;
 
   const user = `Extension kind: ${input.kind}
 Stated name: ${sanitize(input.name, 100)}

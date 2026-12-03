@@ -112,6 +112,66 @@ const BINARY_MAGIC: [string, Buffer][] = [
 const ARCHIVE_EXT = /\.(zip|tar|tgz|gz|bz2|xz|7z|rar|jar|whl|dmg|pkg|exe|dll|so|dylib|bin)$/i;
 const MEDIA_EXT = /\.(png|jpe?g|gif|webp|ico|pdf|woff2?|ttf|otf)$/i;
 
+/**
+ * Long lines (single-line bundles, minified code) are scanned in overlapping
+ * windows so regex cost stays linear in the line length instead of the
+ * quadratic worst case some patterns have on one huge string.
+ *
+ * Any match up to WINDOW_OVERLAP chars long lies whole inside some window. A
+ * short match within WINDOW_MARGIN of a cut is left to the neighbouring window
+ * that sees it with context on both sides (a real line start/end is not a
+ * cut), so `\b` and lookarounds are not judged against an artificial edge.
+ * Worst-case regex work is about WINDOW steps per char, whatever the line length.
+ */
+const LONG_LINE = 20_000;
+const WINDOW = 4096;
+const WINDOW_OVERLAP = 1024;
+const WINDOW_MARGIN = 128;
+/** Beyond this a line is cut off and reported as not-scanned, never skipped silently. */
+const MAX_LINE_SCAN = 4_000_000;
+
+const GLOBAL_PATTERNS = new WeakMap<RegExp, RegExp>();
+function globalPattern(re: RegExp): RegExp {
+  let g = GLOBAL_PATTERNS.get(re);
+  if (!g) {
+    g = new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
+    GLOBAL_PATTERNS.set(re, g);
+  }
+  return g;
+}
+
+/** The most severe hit of one rule in one long line, or undefined. `clean` has invisibles stripped. */
+function scanLongLine(rule: LineRule, clean: string, isMd: boolean): { severity: Severity; excerpt: string } | undefined {
+  const re = globalPattern(rule.pattern);
+  const step = WINDOW - WINDOW_OVERLAP;
+  let worst: { severity: Severity; excerpt: string } | undefined;
+  for (let start = 0; start < clean.length; start += step) {
+    const end = Math.min(start + WINDOW, clean.length);
+    const first = start === 0;
+    const last = end === clean.length;
+    const win = clean.slice(start, end);
+    re.lastIndex = 0;
+    for (let m = re.exec(win); m; m = re.exec(win)) {
+      if (m[0].length === 0) re.lastIndex++;
+      const mEnd = m.index + m[0].length;
+      // Near a cut edge: a neighbouring window sees a short match whole, so skip it here.
+      // A match too long for that guarantee (e.g. a base64 run) is taken as is.
+      const nearCut = (!first && m.index < WINDOW_MARGIN) || (!last && mEnd > win.length - WINDOW_MARGIN);
+      if (nearCut && m[0].length <= WINDOW_OVERLAP - 2 * WINDOW_MARGIN) continue;
+      // Grade in local context: the "line" is a whole bundle, so the rest of it says nothing about this hit.
+      const context = win.slice(Math.max(0, m.index - WINDOW_MARGIN), mEnd + WINDOW_MARGIN);
+      const severity = rule.adjust ? rule.adjust(context, isMd) : rule.severity;
+      if (severity === null) continue;
+      if (!worst || SEVERITY_ORDER[severity] > SEVERITY_ORDER[worst.severity]) {
+        worst = { severity, excerpt: win.slice(m.index, m.index + 200) };
+        if (severity === rule.severity) return worst;
+      }
+    }
+    if (last) break;
+  }
+  return worst;
+}
+
 export interface ScanInput {
   path: string;
   content: Buffer;
@@ -171,13 +231,42 @@ export function scanFiles(files: ScanInput[]): Finding[] {
     }
 
     const lines = text.split(/\r?\n/);
+    // Long lines (minified bundles) are scanned in windows; strip invisibles once per line, not once per rule.
+    const longLines = new Map<number, string>();
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      if (line.length <= LONG_LINE) continue;
+      if (line.length > MAX_LINE_SCAN) {
+        findings.push({
+          rule: "not-scanned",
+          severity: "medium",
+          file: f.path,
+          line: i + 1,
+          message: `Not scanned: line ${i + 1} is ${line.length} chars; only the first ${MAX_LINE_SCAN} were checked`,
+        });
+      }
+      longLines.set(i, line.slice(0, MAX_LINE_SCAN).replace(INVISIBLE, ""));
+    }
     for (const rule of LINE_RULES) {
       if (rule.scope === "markdown" && !isMd) continue;
       if (rule.scope === "code" && isMd) continue;
       let worst: Finding | undefined; // one finding per rule per file: the most severe hit
       for (let i = 0; i < lines.length; i++) {
+        const long = longLines.get(i);
+        if (long !== undefined) {
+          const hit = scanLongLine(rule, long, isMd);
+          if (!hit) continue;
+          if (rule.id === "network") {
+            networkFiles.add(f.path);
+            break;
+          }
+          if (!worst || SEVERITY_ORDER[hit.severity] > SEVERITY_ORDER[worst.severity]) {
+            worst = { rule: rule.id, severity: hit.severity, file: f.path, line: i + 1, message: rule.message, excerpt: sanitize(hit.excerpt, 120) };
+            if (hit.severity === rule.severity) break;
+          }
+          continue;
+        }
         const line = lines[i]!;
-        if (line.length > 20_000) continue; // minified blobs are reported by other checks
         const clean = line.replace(INVISIBLE, "");
         if (!rule.pattern.test(clean)) continue;
         if (rule.id === "network") {

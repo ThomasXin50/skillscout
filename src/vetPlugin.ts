@@ -191,6 +191,7 @@ export async function vetPlugin(ref: SkillRef, opts: { refresh?: boolean } = {})
     partnerAudits: [],
     hasCode: codeFiles.length > 0 || a.hooks.length > 0 || a.mcpServers.length > 0,
     codeNote: `${codeFiles.length} code file(s), ${a.hooks.length} hook(s), ${a.mcpServers.length} MCP server(s)`,
+    codeFiles: codeFiles.map((f) => f.path),
     reviewReasons: a.reviewReasons,
   });
 

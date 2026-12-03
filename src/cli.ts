@@ -124,6 +124,7 @@ async function auditSkill(dir: string, useLlm: boolean): Promise<AuditResult> {
     partnerAudits: [],
     hasCode: useLlm && codeFiles.length > 0,
     codeNote: `${codeFiles.length} code file(s)`,
+    codeFiles,
   });
   return { dir, name, verdict, risk, reasons, findings: [...findings, ...(llm.findings ?? [])], llm: { ...llm, findings: undefined }, lock: await lockStatus(dir, files) };
 }
