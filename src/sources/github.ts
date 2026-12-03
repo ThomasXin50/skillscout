@@ -63,6 +63,14 @@ export async function getTree(owner: string, repo: string, sha: string): Promise
   const t = await gh<{ tree: TreeEntry[]; truncated: boolean }>(
     `/repos/${owner}/${repo}/git/trees/${sha}?recursive=1`,
   );
+  // GitHub cuts the listing off on very large repos. Vetting or installing from a
+  // partial list would silently leave files out, so refuse rather than vouch for it.
+  if (t.truncated) {
+    throw new Error(
+      `GitHub returned an incomplete file list for ${owner}/${repo}@${sha.slice(0, 12)} (the repository is too large to list in one request). ` +
+        "skillscout cannot vouch for files it cannot see, so this repository cannot be vetted or installed.",
+    );
+  }
   return t.tree;
 }
 
