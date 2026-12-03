@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -44,11 +45,11 @@ async function readDoc(file: string): Promise<McpDoc> {
 }
 
 /** Write atomically (temp file + rename), optionally keeping a backup of the previous version. */
-async function writeAtomic(file: string, text: string, backup: boolean): Promise<void> {
+export async function writeAtomic(file: string, text: string, backup = false, mode = 0o600): Promise<void> {
   await mkdir(dirname(file), { recursive: true });
   if (backup) await copyFile(file, `${file}.skillscout.bak`).catch(() => {});
-  const tmp = `${file}.skillscout-tmp-${process.pid}`;
-  await writeFile(tmp, text, { mode: 0o600 });
+  const tmp = `${file}.skillscout-tmp-${randomBytes(6).toString("hex")}`;
+  await writeFile(tmp, text, { mode });
   await rename(tmp, file);
 }
 

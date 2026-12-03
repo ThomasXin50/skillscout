@@ -120,18 +120,18 @@ describe("B: re-installing over a managed skill", () => {
     await expect(installSkill("o/r:a/foo", SHA, opts())).resolves.toMatchObject({ name: "foo" });
   });
 
-  it("refuses to overwrite local edits unless forced", async () => {
+  it("refuses to overwrite local edits without overwrite", async () => {
     await writeFile(file(), "my edits");
     await expect(installSkill("o/r:a/foo", SHA, opts())).rejects.toThrow(/modified after install/);
     expect(await readFile(file(), "utf8")).toBe("my edits");
-    await installSkill("o/r:a/foo", SHA, opts({ force: true }));
+    await installSkill("o/r:a/foo", SHA, opts({ overwrite: true }));
     expect(await readFile(file(), "utf8")).toContain("from a");
   });
 
-  it("refuses to replace a skill from a different source or path unless forced", async () => {
+  it("refuses to replace a skill from a different source or path without overwrite", async () => {
     await expect(installSkill("o/r:b/foo", SHA, opts())).rejects.toThrow(/different skill \(o\/r:a\/foo\)/);
     expect(await readFile(file(), "utf8")).toContain("from a");
-    await installSkill("o/r:b/foo", SHA, opts({ force: true }));
+    await installSkill("o/r:b/foo", SHA, opts({ overwrite: true }));
     expect(await readFile(file(), "utf8")).toContain("from b");
     expect((await readLock("project", project)).entries["skill:foo"]!.path).toBe("b/foo");
   });
@@ -205,7 +205,7 @@ describe("C: plugin state", () => {
     setPlugin("v2");
     await vet(SHA2);
     await expect(installPlugin("o/r:p", SHA2, opts({ projectDir: other }))).rejects.toThrow(/different version/);
-    await expect(installPlugin("o/r:p", SHA2, opts({ force: true, projectDir: other }))).rejects.toThrow(/different version/);
+    await expect(installPlugin("o/r:p", SHA2, opts({ overwrite: true, projectDir: other }))).rejects.toThrow(/different version/);
     expect(await readFile(join(copy(), "commands", "x.md"), "utf8")).toBe("v1");
 
     await installPlugin("o/r:p", SHA2, opts()); // the only pinner upgrades
@@ -213,12 +213,12 @@ describe("C: plugin state", () => {
     expect((await readLock("project", project)).entries["plugin:demo"]!.sha).toBe(SHA2);
   });
 
-  it("does not overwrite an unrecorded copy with different content unless forced", async () => {
+  it("does not overwrite an unrecorded copy with different content without overwrite", async () => {
     await mkdir(join(copy(), "commands"), { recursive: true });
     await writeFile(join(copy(), "commands", "x.md"), "left over");
     await expect(installPlugin("o/r:p", SHA, opts())).rejects.toThrow(/no lockfile skillscout knows of/);
     expect(await readFile(join(copy(), "commands", "x.md"), "utf8")).toBe("left over");
-    await installPlugin("o/r:p", SHA, opts({ force: true }));
+    await installPlugin("o/r:p", SHA, opts({ overwrite: true }));
     expect(await readFile(join(copy(), "commands", "x.md"), "utf8")).toBe("v1");
   });
 

@@ -35,9 +35,12 @@ Use the `skillscout` MCP tools. Do not install third-party skills, MCP servers o
 - **review**: set `acknowledge_risk: true` only after the user has seen *this item's* reasons and said yes.
 - **block**: do not install. Explain the findings. Use `force: true` only if the user explicitly insists after reviewing the files themselves.
 
-Never set `acknowledge_risk` or `force` on your own judgment, and never carry an approval from one item over to another.
+Each flag does one thing. `force` does not acknowledge a review, and neither replaces files: if an install stops because a skill was edited locally or came from a different source (or a leftover plugin copy is in the way), ask the user, then retry with `overwrite: true`. `overwrite` waives no verdict.
+
+Never set `acknowledge_risk`, `force` or `overwrite` on your own judgment, and never carry an approval from one item over to another.
 
 ## Maintenance
 
 - Run `check_updates` occasionally or when asked. Updates are re-vetted but never applied automatically, so treat an upgrade like a new install.
 - `uninstall` removes only what skillscout installed. If a skill was edited locally, tell the user before passing `force: true`.
+- After a project-scope install, pass on the `next` line: commit the lockfile and the installed files so teammates get the same pinned content.
