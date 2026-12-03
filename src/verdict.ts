@@ -71,7 +71,7 @@ export function downgradeBlocker(input: VerdictInput): string | undefined {
   const blocking = input.staticFindings.filter((f) => f.severity === "critical" || f.severity === "high");
   const seen = new Set(llm.reviewedFiles ?? []);
   for (const f of blocking) {
-    if (NEVER_DOWNGRADE.has(f.rule)) return `${f.rule} is never overruled`;
+    if (NEVER_DOWNGRADE.has(f.rule) || f.rule.startsWith("decoded:")) return `${f.rule} is never overruled`;
     if (DOC_FILE.test(f.file)) return `finding in ${f.file}, which is documentation or a tool description`;
     if (!seen.has(f.file)) return `${f.file} was not part of the model review`;
   }
