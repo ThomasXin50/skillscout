@@ -88,7 +88,7 @@ Rules grade each hit in context. For example, `curl https://vendor… | bash` in
 | Set | n | Flagged (block or review) | Blocked |
 |---|---|---|---|
 | MalSkillBench malicious: code injection / mixed / prompt injection / in the wild | 38 each | 71% / 61% / 74% / 63% | 47% / 42% / 40% / 34% |
-| HF agent-skill-malware, malicious | 124 | 56% | 48% |
+| HF agent-skill-malware, malicious | 124 | 59% | 48% |
 | MalSkillBench benign (popular skills) | 150 | 13% | 3.3% |
 | HF agent-skill-malware, benign | 223 | 5.4% | 1.8% |
 | skills.sh top 75 | 75 | 11% | 4.0% |
