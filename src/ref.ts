@@ -61,6 +61,10 @@ function basename(p: string): string {
   return parts[parts.length - 1] ?? "";
 }
 
-export function refId(r: { owner: string; repo: string; skill: string }): string {
-  return `${r.owner}/${r.repo}/${r.skill}`;
+/**
+ * Vet-cache id. A ref with an explicit path keeps it ("owner/repo:path"), so two
+ * skill directories with the same basename in one repo never share a vet result.
+ */
+export function refId(r: { owner: string; repo: string; skill: string; path?: string }): string {
+  return r.path === undefined ? `${r.owner}/${r.repo}/${r.skill}` : `${r.owner}/${r.repo}:${r.path}`;
 }

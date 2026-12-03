@@ -40,13 +40,25 @@ function gate(v: VetResult, o: InstallOptions): void {
 }
 
 export async function readLock(scope: Scope, projectDir: string, client: Client = "claude"): Promise<Lockfile> {
+  const p = lockfilePath(scope, projectDir, client);
+  let text: string;
   try {
-    const l = JSON.parse(await readFile(lockfilePath(scope, projectDir, client), "utf8")) as Lockfile;
-    if (l.version === 1 && l.entries) return l;
-  } catch {
-    /* none yet */
+    text = await readFile(p, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, entries: {} };
+    throw new Error(`Cannot read ${p}: ${(e as Error).message}`);
   }
-  return { version: 1, entries: {} };
+  // A damaged lockfile is never treated as empty: the next write would drop every pin.
+  let l: Lockfile;
+  try {
+    l = JSON.parse(text) as Lockfile;
+  } catch (e) {
+    throw new Error(`${p} is not valid JSON (${(e as Error).message}). Fix or remove it; skillscout will not overwrite it.`);
+  }
+  if (l?.version !== 1 || !l.entries || typeof l.entries !== "object") {
+    throw new Error(`${p} is not a version 1 skillscout lockfile. Fix or remove it; skillscout will not overwrite it.`);
+  }
+  return l;
 }
 
 async function writeLock(scope: Scope, projectDir: string, lock: Lockfile, client: Client = "claude"): Promise<void> {
@@ -80,8 +92,19 @@ export async function installSkill(refStr: string, sha: string, o: InstallOption
   const lock = await readLock(o.scope, o.projectDir, client);
 
   const exists = await stat(dest).then(() => true, () => false);
-  if (exists && !lock.entries[key]) {
+  const prev = lock.entries[key];
+  if (exists && !prev) {
     throw new Error(`${dest} already exists and is not managed by skillscout. Not overwriting it.`);
+  }
+  if (exists && prev && !o.force) {
+    if (prev.source !== vet.source || prev.path !== vet.path) {
+      throw new Error(
+        `${dest} holds a different skill (${prev.source}:${prev.path}). Ask the user; retry with force=true only if they want it replaced by ${vet.source}:${vet.path}.`,
+      );
+    }
+    if ((await hashInstalledDir(dest).catch(() => undefined)) !== prev.contentHash) {
+      throw new Error(`${dest} was modified after install. Ask the user; retry with force=true only if they want those edits overwritten.`);
+    }
   }
 
   await mkdir(base, { recursive: true });
@@ -188,6 +211,7 @@ export async function uninstall(kind: "skill" | "mcp" | "plugin", name: string, 
   if (!entry) throw new Error(`${key} is not managed by skillscout in ${client}'s ${o.scope} scope; not removing it.`);
 
   let removed: string;
+  let note: string | undefined;
   if (kind === "skill") {
     if (!SKILL_DIR_NAME.test(name)) throw new Error(`Unsafe skill name: ${name}`);
     const dir = join(skillsDir(o.scope, o.projectDir, client), name);
@@ -199,16 +223,28 @@ export async function uninstall(kind: "skill" | "mcp" | "plugin", name: string, 
     removed = dir;
   } else if (kind === "plugin") {
     if (!PLUGIN_NAME.test(name)) throw new Error(`Unsafe plugin name: ${name}`);
-    await claude(["plugin", "uninstall", `${name}@${MARKETPLACE}`, "--scope", o.scope]);
-    await rm(join(marketplaceDir(), "plugins", name), { recursive: true, force: true });
-    await writeMarketplace();
+    try {
+      await claude(["plugin", "uninstall", `${name}@${MARKETPLACE}`, "--scope", o.scope]);
+    } catch (e) {
+      // Already gone from Claude Code (e.g. the user ran /plugin uninstall): still clear our record.
+      if (!o.force && !/not found in installed plugins|is not installed/i.test((e as Error).message)) {
+        throw new Error(`${(e as Error).message} If the plugin is already removed from Claude Code, retry with force=true to clear skillscout's record.`);
+      }
+    }
+    const others = await otherPins(name, lockfilePath(o.scope, o.projectDir), o.projectDir);
+    if (others.length) {
+      note = `Kept the pinned copy in ${marketplaceDir()}: still used by ${others.join(", ")}.`;
+    } else {
+      await rm(join(marketplaceDir(), "plugins", name), { recursive: true, force: true });
+      await writeMarketplace();
+    }
     removed = `${name}@${MARKETPLACE}`;
   } else {
     removed = await setMcpServer(o.scope, o.projectDir, name, undefined, client);
   }
   delete lock.entries[key];
   await writeLock(o.scope, o.projectDir, lock, client);
-  return { client, removed, key };
+  return { client, removed, key, ...(note ? { note } : {}) };
 }
 
 // ---- plugins --------------------------------------------------------------
@@ -241,6 +277,32 @@ async function writeMarketplace(): Promise<void> {
   );
 }
 
+/** Whether a lockfile pins `key`. One that cannot be read counts as pinning it, so a shared copy is never deleted on a guess. */
+async function pins(lockPath: string, key: string): Promise<boolean> {
+  try {
+    return !!(JSON.parse(await readFile(lockPath, "utf8")) as Lockfile).entries?.[key];
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+}
+
+const refsPath = () => join(marketplaceDir(), "refs.json");
+
+/**
+ * Lockfiles other than `own` that pin this plugin. There is one marketplace copy
+ * per machine but a lockfile per project and scope, so refs.json lists every
+ * lockfile that installed a plugin. This project's two lockfiles are always
+ * checked as well, which covers installs made before refs.json existed.
+ */
+async function otherPins(name: string, own: string, projectDir: string): Promise<string[]> {
+  const listed = (await readFile(refsPath(), "utf8").then(JSON.parse).catch(() => ({})))?.[name];
+  const candidates = new Set<string>([...(Array.isArray(listed) ? listed : []), lockfilePath("user", projectDir), lockfilePath("project", projectDir)]);
+  candidates.delete(own);
+  const out: string[] = [];
+  for (const p of candidates) if (typeof p === "string" && (await pins(p, `plugin:${name}`))) out.push(p);
+  return out;
+}
+
 async function claude(args: string[]): Promise<string> {
   try {
     const { stdout } = await exec("claude", args, { timeout: 120000 });
@@ -270,15 +332,36 @@ export async function installPlugin(refStr: string, sha: string, o: InstallOptio
   const key = `plugin:${name}`;
   const lock = await readLock(o.scope, o.projectDir);
   const dest = join(marketplaceDir(), "plugins", name);
-  const existing = await stat(dest).then(() => true, () => false);
-  if (existing && !lock.entries[key] && !(await readLock(o.scope === "user" ? "project" : "user", o.projectDir)).entries[key]) {
-    throw new Error(`${dest} exists but is not recorded in a skillscout lockfile; not overwriting it.`);
+  const own = lockfilePath(o.scope, o.projectDir);
+  const others = await otherPins(name, own, o.projectDir);
+  // The copy is shared by every project and scope. Identical bytes can be shared; a different version cannot.
+  const copyHash = await hashInstalledDir(dest).catch(() => undefined);
+  if (copyHash !== undefined && copyHash !== vet.contentHash) {
+    if (others.length) {
+      throw new Error(
+        `${dest} holds a different version of ${name}, pinned by ${others.join(", ")}. The copy is shared: install that same sha here, or uninstall the plugin there first.`,
+      );
+    }
+    if (!lock.entries[key] && !o.force) {
+      throw new Error(
+        `${dest} exists with different content and no lockfile skillscout knows of records it (a failed earlier install, or another project's). Ask the user; retry with force=true only if they want it replaced.`,
+      );
+    }
   }
-  await writePluginFiles(fetched.files, dest);
+  if (copyHash !== vet.contentHash) await writePluginFiles(fetched.files, dest);
   await writeMarketplace();
 
   await claude(["plugin", "marketplace", "update", MARKETPLACE]).catch(() => undefined); // first install adds it below
-  await claude(["plugin", "install", name, "--marketplace", marketplaceDir(), "--scope", o.scope]);
+  try {
+    await claude(["plugin", "install", name, "--marketplace", marketplaceDir(), "--scope", o.scope]);
+  } catch (e) {
+    // Do not leave a copy no lockfile records: it would block every retry.
+    if (copyHash === undefined) {
+      await rm(dest, { recursive: true, force: true });
+      await writeMarketplace();
+    }
+    throw e;
+  }
 
   lock.entries[key] = {
     kind: "plugin",
@@ -292,6 +375,8 @@ export async function installPlugin(refStr: string, sha: string, o: InstallOptio
     ...(vet.verdict !== "allow" ? { acknowledgedRisk: true } : {}),
   };
   await writeLock(o.scope, o.projectDir, lock);
+  const refs = (await readFile(refsPath(), "utf8").then(JSON.parse).catch(() => ({}))) as Record<string, string[]>;
+  await writeFile(refsPath(), JSON.stringify({ ...refs, [name]: [...others, own] }, null, 2) + "\n");
   return {
     installed: `${name}@${MARKETPLACE}`,
     copy: dest,
