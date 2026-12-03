@@ -78,8 +78,9 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
       if (osv.error) notes.push(osv.error);
 
       const tar = await npmTarballFiles(info.dist.tarball);
-      files = tar.files.filter((f) => !f.path.includes("node_modules/"));
+      files = tar.files.filter((f) => !isBundledDep(f.path));
       skipped = tar.skipped;
+      findings.push(...notScannedFindings(skipped, tar.files.filter((f) => isBundledDep(f.path)).map((f) => f.path)));
       const scanned = scanFiles(files)
         .filter((f) => !(f.rule === "package-install-script" && f.file === "package.json")) // reported above, precisely
         .map(adjustForPackage);
@@ -99,6 +100,7 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
           const unpacked = await pypiFiles(info.dist);
           files = unpacked.files;
           skipped = unpacked.skipped;
+          findings.push(...notScannedFindings(skipped));
           findings.push(...scanFiles(files).map(adjustForPackage));
           notes.push(`Scanned the ${info.dist.kind}; Python dependencies are not checked.`);
         } catch (e) {
@@ -213,6 +215,59 @@ async function remoteVet(entry: McpServerEntry, remote: McpRemote, probe: boolea
     requiredEnv: headers.map((h) => ({ name: envName(h.name), secret: h.secret, description: `Value for header ${h.name}. ${h.description}` })),
   };
   return { findings, reviewReasons, files, contentHash, plan };
+}
+
+const isBundledDep = (path: string) => path.includes("node_modules/");
+const DOC_EXT = /\.(md|mdx|markdown|txt)$/i;
+/** Reasons that only mean "too big / too many", as opposed to an entry that is odd in itself (link, traversal, encrypted). */
+const SIZE_REASON = /^(file larger than|file too large|file count limit|total size limit)/;
+const MAX_NOT_SCANNED = 25;
+
+/**
+ * Package files that were neither scanned nor shown to the model review must
+ * show up in the verdict: each becomes a medium `not-scanned` finding, which
+ * forces at least "review". Otherwise a server could keep its real code in one
+ * oversized bundle, behind a link, or past the file limit and still come out "allow".
+ *
+ * Only a documentation file (by extension) left out for size or count is capped,
+ * as adjustForPackage caps findings in docs. Nothing else is: not skipped code,
+ * not files under tests/ or docs/ (unlike a scanned file, nobody saw what is in
+ * them), and not a link, traversal or unreadable entry whatever its name.
+ *
+ * `bundled` lists files under node_modules/ (npm bundledDependencies), which
+ * ship inside the package and run with it but are left out of the scan.
+ */
+export function notScannedFindings(skipped: { path: string; reason: string }[], bundled: string[] = []): Finding[] {
+  const out: Finding[] = [];
+  const bundledSkipped = skipped.filter((s) => isBundledDep(s.path));
+  const bundledCount = bundled.length + bundledSkipped.length;
+  if (bundledCount) {
+    out.push({
+      rule: "bundled-deps-not-scanned",
+      severity: "medium",
+      file: "node_modules/",
+      message: `Not scanned: ${bundledCount} file(s) of bundled dependencies under node_modules/, which ship inside the package and run with it, e.g. ${sanitize(bundled[0] ?? bundledSkipped[0]!.path, 120)}`,
+    });
+  }
+  const each = skipped
+    .filter((s) => !isBundledDep(s.path))
+    .map((s): Finding => {
+      const f: Finding = { rule: "not-scanned", severity: "medium", file: sanitize(s.path, 200), message: `Not scanned: ${sanitize(s.reason, 80)}` };
+      return DOC_EXT.test(s.path) && SIZE_REASON.test(s.reason) ? capFinding(f, "package documentation") : f;
+    })
+    .sort((a, b) => Number(b.severity === "medium") - Number(a.severity === "medium")); // uncapped first, so the limit below never hides them behind docs
+  out.push(...each.slice(0, MAX_NOT_SCANNED));
+  const rest = each.slice(MAX_NOT_SCANNED);
+  if (rest.length) {
+    const uncapped = rest.filter((f) => f.severity === "medium").length;
+    out.push({
+      rule: "not-scanned",
+      severity: uncapped ? "medium" : "low",
+      file: "(package)",
+      message: `Not scanned: ${rest.length} more file(s), ${uncapped ? `${uncapped} of them not documentation` : "all documentation"}`,
+    });
+  }
+  return out;
 }
 
 /**

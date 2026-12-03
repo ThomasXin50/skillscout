@@ -6,21 +6,22 @@ import { scanFiles } from "./scan/rules.js";
 import { repoProvenance, resolveCommit } from "./sources/github.js";
 import { partnerAudits } from "./sources/skillssh.js";
 import { decide } from "./verdict.js";
-import { loadVet, saveVet } from "./vetCache.js";
+import { loadReusableVet, saveVet } from "./vetCache.js";
 import type { FetchedSkill, SkillRef, VetResult } from "./types.js";
 
 const CODE_EXT = /\.(sh|bash|zsh|fish|py|js|mjs|cjs|ts|rb|pl|php|ps1|bat|cmd|go|rs|lua)$/i;
 
 /**
  * `fetched` is undefined on a cache hit: a commit is immutable, so a verdict for
- * the same id + commit + path is reused without downloading anything.
+ * the same id + commit + path is reused without downloading anything, unless it
+ * came from another skillscout version or lacks a model review that is now possible.
  * install_skill always re-downloads and checks the content hash.
  */
 export async function vetSkill(ref: SkillRef, opts: { refresh?: boolean } = {}): Promise<{ result: VetResult; fetched?: FetchedSkill }> {
   const id = refId(ref);
   if (!opts.refresh) {
     const sha = await resolveCommit(ref.owner, ref.repo, ref.ref);
-    const cached = await loadVet("skill", id, sha);
+    const cached = await loadReusableVet("skill", id, sha);
     if (cached && (ref.path === undefined || ref.path === cached.path)) return { result: cached };
     ref = { ...ref, ref: sha }; // pin so the download below matches the commit we looked up
   }

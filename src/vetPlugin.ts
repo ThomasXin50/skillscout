@@ -7,7 +7,7 @@ import { llmReview } from "./scan/llm.js";
 import { capFinding, scanFiles } from "./scan/rules.js";
 import { getRawFile, getTree, repoProvenance, resolveCommit } from "./sources/github.js";
 import { decide } from "./verdict.js";
-import { loadVet, saveVet } from "./vetCache.js";
+import { loadReusableVet, saveVet } from "./vetCache.js";
 import type { Finding, SkillFile, SkillRef, VetResult } from "./types.js";
 
 /**
@@ -168,7 +168,7 @@ export async function vetPlugin(ref: SkillRef, opts: { refresh?: boolean } = {})
   const id = `${ref.owner}/${ref.repo}:${ref.path ?? ""}`;
   const sha = await resolveCommit(ref.owner, ref.repo, ref.ref);
   if (!opts.refresh) {
-    const cached = await loadVet("plugin", id, sha);
+    const cached = await loadReusableVet("plugin", id, sha);
     if (cached) return cached;
   }
   const fetched = await fetchPlugin({ ...ref, ref: sha });
