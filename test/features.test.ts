@@ -88,7 +88,7 @@ describe("plugins", () => {
       file(".mcp.json", JSON.stringify({ mcpServers: { a: { command: "npx", args: ["-y", "some-server"] }, b: { command: "npx", args: ["-y", "pinned@1.2.3"] } } })),
     ]);
     expect(a.findings.map((f) => `${f.rule}:${f.severity}`)).toEqual(["hook-remote-code:high", "plugin-hook:medium", "unpinned-mcp-package:medium"]);
-    expect(a.reviewReasons.join(" ")).toMatch(/2 hook command\(s\).*dependencies/);
+    expect(a.reviewReasons.join(" ")).toMatch(/2 hook\(s\).*dependencies/);
   });
 
   it("caps findings in tests/docs but not in loaded components", () => {

@@ -160,7 +160,7 @@ export function analyzePlugin(files: SkillFile[]): { findings: Finding[]; review
             : ["hook-unrecognized", "medium", `Unrecognized hook type, runs ${on}; it could not be analyzed`];
     findings.push({ rule, severity, file: h.file, message, excerpt: sanitize(h.command, 120) });
   }
-  if (hooks.length) reviewReasons.push(`Plugin defines ${hooks.length} hook command(s) that run automatically without asking.`);
+  if (hooks.length) reviewReasons.push(`Plugin defines ${hooks.length} hook(s) that run automatically without asking.`);
 
   // MCP and language servers bundled with the plugin: both are commands Claude Code starts on its own.
   const names: string[] = [];
@@ -240,14 +240,14 @@ export async function vetPlugin(ref: SkillRef, opts: { refresh?: boolean } = {})
     llmReview({ kind: "plugin", name, description, files: fetched.files }),
     repoProvenance(ref.owner, ref.repo),
   ]);
-  if (a.mcpServers.length) provenance.notes.push(`Bundles MCP server(s): ${a.mcpServers.map((n) => sanitize(n, 40)).join(", ")}.`);
+  if (a.mcpServers.length) provenance.notes.push(`Bundles MCP or LSP server(s): ${a.mcpServers.map((n) => sanitize(n, 40)).join(", ")}.`);
 
   const { verdict, risk, reasons } = decide({
     staticFindings,
     llm,
     partnerAudits: [],
     hasCode: codeFiles.length > 0 || a.hooks.length > 0 || a.mcpServers.length > 0,
-    codeNote: `${codeFiles.length} code file(s), ${a.hooks.length} hook(s), ${a.mcpServers.length} MCP server(s)`,
+    codeNote: `${codeFiles.length} code file(s), ${a.hooks.length} hook(s), ${a.mcpServers.length} MCP or LSP server(s)`,
     codeFiles: codeFiles.map((f) => f.path),
     reviewReasons: a.reviewReasons,
   });
