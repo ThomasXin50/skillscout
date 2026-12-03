@@ -144,6 +144,7 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
     llm,
     partnerAudits: [],
     hasCode,
+    codeFiles: reviewFiles.map((f) => f.path).filter((p) => /\.(m?[jt]s|cjs|py)$/i.test(p)),
     reviewReasons,
     // Package source only. Remote servers have tool descriptions (markdown), which never downgrade anyway.
     reviewMayDowngradeStatic: true,

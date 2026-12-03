@@ -1,5 +1,6 @@
 import type { Finding, LlmReview, PartnerAudit, RiskLevel, Severity, Verdict } from "./types.js";
 import { SEVERITY_ORDER } from "./types.js";
+import { sanitize } from "./sanitize.js";
 
 const RISK_RANK: Record<RiskLevel, number> = { safe: 0, low: 1, unknown: 2, medium: 2, high: 3, critical: 4 };
 
@@ -26,6 +27,11 @@ export interface VerdictInput {
   hasCode: boolean;
   /** Short description of the code files, e.g. "3 code files, e.g. scripts/run.sh". */
   codeNote?: string;
+  /**
+   * Paths of the code files. When given, a model review that did not read all
+   * of them (files are omitted for length) forces at least "review".
+   */
+  codeFiles?: string[];
   /** Extra kind-specific reasons that force at least "review". */
   reviewReasons?: string[];
   /**
@@ -64,6 +70,7 @@ export function downgradeBlocker(input: VerdictInput): string | undefined {
  *  - high from the reviewer model or partners        -> review (models/partners can be wrong; a human decides)
  *  - medium from anywhere                            -> review
  *  - no semantic review AND executable code          -> review (static rules alone are not enough for code)
+ *  - semantic review that skipped some code files    -> review (a partial review is not a clean one)
  *  - otherwise                                       -> allow
  * "allow" never means "proven safe"; it means nothing we checked raised a flag.
  */
@@ -108,6 +115,15 @@ export function decide(input: VerdictInput): { verdict: Verdict; risk: RiskLevel
     if (llm.matchesDescription === false) {
       review = true;
       reasons.push("Semantic review: behavior does not match the stated description.");
+    }
+    const seen = new Set(llm.reviewedFiles ?? []);
+    const unreviewed = (input.codeFiles ?? []).filter((p) => !seen.has(p));
+    if (unreviewed.length) {
+      bump("unknown");
+      review = true;
+      reasons.push(
+        `Semantic review did not read ${unreviewed.length} of ${input.codeFiles!.length} code file(s), e.g. ${unreviewed.slice(0, 2).map((p) => sanitize(p, 80)).join(", ")}. Its rating covers only the files it read.`,
+      );
     }
   } else if (llm.status === "refused") {
     bump("high");

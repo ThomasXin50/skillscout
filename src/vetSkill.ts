@@ -55,6 +55,7 @@ export async function vetSkill(ref: SkillRef, opts: { refresh?: boolean } = {}):
     partnerAudits: audits,
     hasCode,
     codeNote,
+    codeFiles,
   });
 
   const result: VetResult = {
