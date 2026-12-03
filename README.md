@@ -42,10 +42,10 @@ Codex's `config.toml` is edited in place. Other lines and comments are kept. The
 ## CLI: audit skills in CI
 
 ```bash
-npx skillscout audit [dirs...] [--format text|json|sarif] [--fail-on block|review] [--llm]
+npx skillscout audit [dirs...] [--format text|json|sarif] [--fail-on block|review] [--fail-on-drift] [--llm]
 ```
 
-It scans whichever of `./.claude/skills`, `./.agents/skills` and `./.cursor/skills` exist by default; pass directories to scan others (for example `~/.claude/skills`). For each skill it reports whether the skill matches the lockfile, was modified, or isn't managed by skillscout. It exits with code 1 when any skill reaches the `--fail-on` level, which defaults to `block`. Use `--format sarif` to upload results to GitHub code scanning.
+It scans whichever of `./.claude/skills`, `./.agents/skills` and `./.cursor/skills` exist by default; pass directories to scan others (for example `~/.claude/skills`). For each skill it reports whether the skill matches the lockfile, was modified, or isn't managed by skillscout. It exits with code 1 when any skill reaches the `--fail-on` level, which defaults to `block`. With `--fail-on-drift` it also exits with code 1 when a skill recorded in the lockfile was modified since install, or when the lockfile can't be read. Skills the lockfile doesn't know about don't count. Drift is marked in the text output, is the `lock` field in JSON, and is a `lockfile-drift` (or `lockfile-unreadable`) result in SARIF. Use `--format sarif` to upload results to GitHub code scanning.
 
 ## What gets checked
 
@@ -77,7 +77,7 @@ The exception never applies to:
 
 The verdict says when this happened.
 
-Very long lines, such as single-line bundles, are scanned in overlapping windows, so minified code gets the same rules. A GitHub repository too large to list in one request is refused rather than vetted from a partial file list.
+Very long lines, such as single-line bundles, are scanned in overlapping windows, so minified code gets the same rules. Lines joined with a trailing backslash are also checked as one line, so a command split across lines is graded like the one-line form. A GitHub repository too large to list in one request is refused rather than vetted from a partial file list.
 
 Rules grade each hit in context. For example, `curl https://vendor… | bash` in a skill's setup docs is medium. The same pattern is critical from a raw IP, over plain http, from a paste site, or inside a script. Findings in files the agent never loads are capped at low/medium: package READMEs, and a plugin's tests and docs. A skill's own markdown is not capped, because it *is* the agent's instructions.
 

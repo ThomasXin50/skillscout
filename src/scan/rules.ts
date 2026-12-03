@@ -184,6 +184,50 @@ function isProbablyText(buf: Buffer): boolean {
   return true;
 }
 
+interface ScanUnit {
+  text: string;
+  /** 1-based number of the (first) physical line. */
+  line: number;
+  /** True for a logical line built from several physical ones. */
+  joined?: boolean;
+}
+
+/** A line continues onto the next when it ends in an odd number of backslashes (`\\` is a literal one). */
+function continues(line: string): boolean {
+  let n = 0;
+  for (let i = line.length - 1; i >= 0 && line.charCodeAt(i) === 92; i--) n++;
+  return n % 2 === 1;
+}
+
+/**
+ * What the line rules run over: every physical line, and after each group of
+ * lines chained with a trailing backslash, the logical line a shell (or Python,
+ * or a JS string) sees: backslash and newline removed, reported at the group's
+ * first line. Otherwise `curl https://… \` + `| bash` is never seen as one command.
+ *
+ * The physical lines stay in, so a stray backslash cannot hide a line-anchored
+ * match either, and a file with no continuations yields exactly its lines.
+ * Applies to every text file, markdown included: a skill's fenced commands are
+ * what the agent runs.
+ */
+function logicalUnits(lines: string[]): ScanUnit[] {
+  const units: ScanUnit[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    units.push({ text: lines[i]!, line: i + 1 });
+    if (!continues(lines[i]!) || i + 1 >= lines.length) continue;
+    const start = i;
+    const parts: string[] = [];
+    while (i + 1 < lines.length && continues(lines[i]!)) {
+      parts.push(lines[i]!.slice(0, -1));
+      i++;
+      units.push({ text: lines[i]!, line: i + 1 });
+    }
+    parts.push(lines[i]!);
+    units.push({ text: parts.join(""), line: start + 1, joined: true });
+  }
+  return units;
+}
+
 export function scanFiles(files: ScanInput[]): Finding[] {
   const findings: Finding[] = [];
   const networkFiles = new Set<string>();
@@ -230,19 +274,22 @@ export function scanFiles(files: ScanInput[]): Finding[] {
       if (/(^|\/)SKILL\.md$/.test(f.path)) findings.push(...frontmatterFindings(f.path, text));
     }
 
-    const lines = text.split(/\r?\n/);
+    // Physical lines, plus one extra unit per backslash-continued group (see logicalUnits).
+    const units = logicalUnits(text.split(/\r?\n/));
     // Long lines (minified bundles) are scanned in windows; strip invisibles once per line, not once per rule.
     const longLines = new Map<number, string>();
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]!;
+    for (let i = 0; i < units.length; i++) {
+      const { text: line, line: lineNo, joined } = units[i]!;
       if (line.length <= LONG_LINE) continue;
       if (line.length > MAX_LINE_SCAN) {
         findings.push({
           rule: "not-scanned",
           severity: "medium",
           file: f.path,
-          line: i + 1,
-          message: `Not scanned: line ${i + 1} is ${line.length} chars; only the first ${MAX_LINE_SCAN} were checked`,
+          line: lineNo,
+          message: joined
+            ? `Not scanned: the continued line starting at line ${lineNo} is ${line.length} chars; only the first ${MAX_LINE_SCAN} were checked as one command`
+            : `Not scanned: line ${lineNo} is ${line.length} chars; only the first ${MAX_LINE_SCAN} were checked`,
         });
       }
       longLines.set(i, line.slice(0, MAX_LINE_SCAN).replace(INVISIBLE, ""));
@@ -251,7 +298,8 @@ export function scanFiles(files: ScanInput[]): Finding[] {
       if (rule.scope === "markdown" && !isMd) continue;
       if (rule.scope === "code" && isMd) continue;
       let worst: Finding | undefined; // one finding per rule per file: the most severe hit
-      for (let i = 0; i < lines.length; i++) {
+      for (let i = 0; i < units.length; i++) {
+        const { text: line, line: lineNo } = units[i]!;
         const long = longLines.get(i);
         if (long !== undefined) {
           const hit = scanLongLine(rule, long, isMd);
@@ -261,12 +309,11 @@ export function scanFiles(files: ScanInput[]): Finding[] {
             break;
           }
           if (!worst || SEVERITY_ORDER[hit.severity] > SEVERITY_ORDER[worst.severity]) {
-            worst = { rule: rule.id, severity: hit.severity, file: f.path, line: i + 1, message: rule.message, excerpt: sanitize(hit.excerpt, 120) };
+            worst = { rule: rule.id, severity: hit.severity, file: f.path, line: lineNo, message: rule.message, excerpt: sanitize(hit.excerpt, 120) };
             if (hit.severity === rule.severity) break;
           }
           continue;
         }
-        const line = lines[i]!;
         const clean = line.replace(INVISIBLE, "");
         if (!rule.pattern.test(clean)) continue;
         if (rule.id === "network") {
@@ -276,7 +323,7 @@ export function scanFiles(files: ScanInput[]): Finding[] {
         const severity = rule.adjust ? rule.adjust(clean, isMd) : rule.severity;
         if (severity === null) continue;
         if (!worst || SEVERITY_ORDER[severity] > SEVERITY_ORDER[worst.severity]) {
-          worst = { rule: rule.id, severity, file: f.path, line: i + 1, message: rule.message, excerpt: sanitize(line, 120) };
+          worst = { rule: rule.id, severity, file: f.path, line: lineNo, message: rule.message, excerpt: sanitize(line, 120) };
           if (severity === rule.severity) break;
         }
       }

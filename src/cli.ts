@@ -18,8 +18,25 @@ interface AuditResult {
   reasons: string[];
   findings: Finding[];
   llm: LlmReview;
-  lock?: "matches" | "modified" | "unmanaged";
+  /** Against the project lockfile. Absent when the skill is outside a client's project skills folder. */
+  lock?: LockState;
 }
+
+type LockState = "matches" | "modified" | "unmanaged" | "lockfile-unreadable";
+
+/** States that fail the run under --fail-on-drift: content no longer proven to be what was vetted. */
+const DRIFT: Partial<Record<LockState, { rule: string; note: string; message: string }>> = {
+  modified: {
+    rule: "lockfile-drift",
+    note: "modified since install",
+    message: "Skill content no longer matches the hash recorded in skillscout.lock.json (changed after it was vetted)",
+  },
+  "lockfile-unreadable": {
+    rule: "lockfile-unreadable",
+    note: "lockfile unreadable",
+    message: "skillscout.lock.json could not be read, so the skill cannot be checked against its vetted hash",
+  },
+};
 
 const HELP = `skillscout audit [dir ...] [options]
 
@@ -30,6 +47,8 @@ Each argument may be a skills directory (containing <name>/SKILL.md) or a single
 Options:
   --format text|json|sarif   Output format (default: text)
   --fail-on block|review     Exit 1 if any skill reaches this verdict (default: block)
+  --fail-on-drift            Exit 1 if a skill in the lockfile was modified since install,
+                             or the lockfile cannot be read (unmanaged skills don't count)
   --llm                      Also run the model review (needs ANTHROPIC_API_KEY; billed)
   -h, --help                 Show this help
 `;
@@ -39,6 +58,7 @@ export async function runCli(argv: string[]): Promise<number> {
   let format = "text";
   let failOn: Verdict = "block";
   let llm = false;
+  let failOnDrift = false;
   const dirs: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
@@ -48,6 +68,7 @@ export async function runCli(argv: string[]): Promise<number> {
     } else if (a === "--format") format = args[++i] ?? "text";
     else if (a === "--fail-on") failOn = (args[++i] ?? "block") as Verdict;
     else if (a === "--llm") llm = true;
+    else if (a === "--fail-on-drift") failOnDrift = true;
     else dirs.push(a);
   }
   if (!["text", "json", "sarif"].includes(format) || !["block", "review"].includes(failOn)) {
@@ -63,11 +84,12 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   if (format === "json") process.stdout.write(JSON.stringify(results, null, 2) + "\n");
-  else if (format === "sarif") process.stdout.write(JSON.stringify(toSarif(results), null, 2) + "\n");
+  else if (format === "sarif") process.stdout.write(JSON.stringify(toSarif(results, failOnDrift), null, 2) + "\n");
   else printText(results);
 
   const failing = results.filter((r) => r.verdict === "block" || (failOn === "review" && r.verdict === "review"));
-  return failing.length ? 1 : 0;
+  const drifted = failOnDrift && results.some((r) => r.lock && DRIFT[r.lock]);
+  return failing.length || drifted ? 1 : 0;
 }
 
 async function skillDirs(root: string): Promise<string[]> {
@@ -131,12 +153,18 @@ async function auditSkill(dir: string, useLlm: boolean): Promise<AuditResult> {
   return { dir, name, verdict, risk, reasons, findings: [...findings, ...(llm.findings ?? [])], llm: { ...llm, findings: undefined }, lock: await lockStatus(dir, files) };
 }
 
-async function lockStatus(dir: string, files: { path: string; content: Buffer }[]): Promise<AuditResult["lock"]> {
+async function lockStatus(dir: string, files: { path: string; content: Buffer }[]): Promise<LockState | undefined> {
   // <project>/<client dir>/skills/<name> -> that client's project lockfile
   const m = dir.match(/^(.*)\/\.(claude|agents|cursor)\/skills\/([^/]+)$/);
   if (!m) return undefined;
   const client = ({ claude: "claude", agents: "codex", cursor: "cursor" } as const)[m[2] as "claude" | "agents" | "cursor"];
-  const lock = await readLock("project", m[1]!, client);
+  let lock: Awaited<ReturnType<typeof readLock>>;
+  try {
+    lock = await readLock("project", m[1]!, client);
+  } catch {
+    // A corrupt lockfile proves nothing about any skill under it; say so instead of "unmanaged".
+    return "lockfile-unreadable";
+  }
   const entry = lock.entries[`skill:${m[3]}`];
   if (!entry) return "unmanaged";
   return hashFiles(files) === entry.contentHash ? "matches" : "modified";
@@ -148,20 +176,38 @@ function printText(results: AuditResult[]) {
     return;
   }
   for (const r of results) {
+    const drift = r.lock && DRIFT[r.lock];
     const mark = r.verdict === "allow" ? "ok   " : r.verdict === "review" ? "REVIEW" : "BLOCK";
-    process.stdout.write(`${mark.padEnd(6)} ${r.name}  (${r.dir})${r.lock === "modified" ? "  [modified since install]" : ""}\n`);
+    process.stdout.write(`${mark.padEnd(6)} ${r.name}  (${r.dir})${drift ? `  [${drift.note}]` : ""}\n`);
     for (const f of r.findings.filter((x) => x.severity !== "info")) {
       process.stdout.write(`         ${f.severity.padEnd(8)} ${f.rule}  ${f.file}${f.line ? ":" + f.line : ""}  ${f.message}\n`);
     }
   }
   const n = (v: Verdict) => results.filter((r) => r.verdict === v).length;
   process.stdout.write(`\n${results.length} skill(s): ${n("allow")} ok, ${n("review")} review, ${n("block")} block\n`);
+  const count = (s: LockState) => results.filter((r) => r.lock === s).length;
+  if (count("modified")) process.stdout.write(`${count("modified")} skill(s) modified since install\n`);
+  if (count("lockfile-unreadable")) process.stdout.write(`${count("lockfile-unreadable")} skill(s) could not be checked: lockfile unreadable\n`);
 }
 
-function toSarif(results: AuditResult[]) {
+function toSarif(results: AuditResult[], failOnDrift = false) {
   const level = (s: string) => (s === "critical" || s === "high" ? "error" : s === "medium" ? "warning" : "note");
   const rules = new Map<string, { id: string; shortDescription: { text: string } }>();
-  const sarifResults = results.flatMap((r) =>
+  const driftResults = results.flatMap((r) => {
+    const drift = r.lock && DRIFT[r.lock];
+    if (!drift) return [];
+    if (!rules.has(drift.rule)) rules.set(drift.rule, { id: drift.rule, shortDescription: { text: drift.message } });
+    return [
+      {
+        ruleId: drift.rule,
+        level: failOnDrift ? "error" : "warning",
+        message: { text: `[${r.name}] ${drift.message}` },
+        properties: { skill: r.name, verdict: r.verdict, lock: r.lock },
+        locations: [{ physicalLocation: { artifactLocation: { uri: relative(process.cwd(), join(r.dir, "SKILL.md")) } } }],
+      },
+    ];
+  });
+  const findingResults = results.flatMap((r) =>
     r.findings
       .filter((f) => f.severity !== "info")
       .map((f) => {
@@ -185,6 +231,6 @@ function toSarif(results: AuditResult[]) {
   return {
     $schema: "https://json.schemastore.org/sarif-2.1.0.json",
     version: "2.1.0",
-    runs: [{ tool: { driver: { name: "skillscout", informationUri: "https://github.com", rules: [...rules.values()] } }, results: sarifResults }],
+    runs: [{ tool: { driver: { name: "skillscout", informationUri: "https://github.com", rules: [...rules.values()] } }, results: [...findingResults, ...driftResults] }],
   };
 }
