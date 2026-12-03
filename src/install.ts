@@ -224,7 +224,7 @@ export async function uninstall(kind: "skill" | "mcp" | "plugin", name: string, 
   } else if (kind === "plugin") {
     if (!PLUGIN_NAME.test(name)) throw new Error(`Unsafe plugin name: ${name}`);
     try {
-      await claude(["plugin", "uninstall", `${name}@${MARKETPLACE}`, "--scope", o.scope]);
+      await claude(["plugin", "uninstall", `${name}@${MARKETPLACE}`, "--scope", o.scope], o.projectDir);
     } catch (e) {
       // Already gone from Claude Code (e.g. the user ran /plugin uninstall): still clear our record.
       if (!o.force && !/not found in installed plugins|is not installed/i.test((e as Error).message)) {
@@ -303,9 +303,10 @@ async function otherPins(name: string, own: string, projectDir: string): Promise
   return out;
 }
 
-async function claude(args: string[]): Promise<string> {
+/** `cwd` matters for --scope project: the CLI resolves the project from its working directory. */
+async function claude(args: string[], cwd?: string): Promise<string> {
   try {
-    const { stdout } = await exec("claude", args, { timeout: 120000 });
+    const { stdout } = await exec("claude", args, { timeout: 120000, ...(cwd ? { cwd } : {}) });
     return stdout;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") throw new Error(`The claude CLI is required for plugins. Run manually: claude ${args.join(" ")}`);
@@ -353,7 +354,7 @@ export async function installPlugin(refStr: string, sha: string, o: InstallOptio
 
   await claude(["plugin", "marketplace", "update", MARKETPLACE]).catch(() => undefined); // first install adds it below
   try {
-    await claude(["plugin", "install", name, "--marketplace", marketplaceDir(), "--scope", o.scope]);
+    await claude(["plugin", "install", name, "--marketplace", marketplaceDir(), "--scope", o.scope], o.projectDir);
   } catch (e) {
     // Do not leave a copy no lockfile records: it would block every retry.
     if (copyHash === undefined) {

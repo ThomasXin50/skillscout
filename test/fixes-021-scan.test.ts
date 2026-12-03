@@ -104,6 +104,13 @@ describe("skillscout audit --fail-on-drift", () => {
     expect(Object.fromEntries(JSON.parse(r.out).map((x: { name: string; lock: string }) => [x.name, x.lock]))).toEqual({ demo: "matches", other: "unmanaged" });
   });
 
+  it("a real corrupt lockfile is reported unreadable and fails --fail-on-drift", async () => {
+    const skills = await project({ lock: "{not json" });
+    const r = await audit(skills, "--fail-on-drift", "--format", "json");
+    expect(r.code).toBe(1);
+    expect(JSON.parse(r.out).find((x: { name: string }) => x.name === "demo").lock).toBe("lockfile-unreadable");
+  });
+
   it("exits 1 on a modified skill only when the flag is given", async () => {
     const skills = await project({ tamper: true });
     const plain = await audit(skills);
