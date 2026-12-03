@@ -4,7 +4,7 @@ import { fetchSkill, hashFiles } from "./fetchSkill.js";
 import { lockfilePath, skillsDir, type Client, type Scope } from "./paths.js";
 import { parseSkillRef, refId } from "./ref.js";
 import { loadVet } from "./vetCache.js";
-import { hasMcpServer, setMcpServer } from "./mcpConfig.js";
+import { hasMcpServer, setMcpServer, writeAtomic } from "./mcpConfig.js";
 import { fetchPlugin, parsePluginRef, writePluginFiles } from "./vetPlugin.js";
 import { userClaudeDir } from "./paths.js";
 import { execFile } from "node:child_process";
@@ -21,9 +21,29 @@ export interface InstallOptions {
   client?: Client;
   /** Required when the verdict is "review": the user has seen the findings and agreed. */
   acknowledgeRisk?: boolean;
-  /** Required when the verdict is "block". Only when the user explicitly insists after reading the files. */
+  /** Required when the verdict is "block". Only when the user explicitly insists after reading the files. Waives nothing else. */
   force?: boolean;
+  /** Replace what is already on disk: a skill edited locally or from a different source, or a plugin copy no lockfile records. */
+  overwrite?: boolean;
 }
+
+/**
+ * Runs the mutating entry points one at a time. Each one reads the lockfile, awaits
+ * the network or a CLI, then writes it back; in parallel the last writer would drop the others' entries.
+ */
+let queue: Promise<unknown> = Promise.resolve();
+function serial<A extends unknown[], R>(fn: (...a: A) => Promise<R>): (...a: A) => Promise<R> {
+  return (...a) => {
+    const run = queue.then(() => fn(...a));
+    queue = run.catch(() => undefined);
+    return run;
+  };
+}
+
+const writeJson = (file: string, data: unknown) => writeAtomic(file, JSON.stringify(data, null, 2) + "\n", false, 0o644);
+const forced = (v: VetResult) => (v.verdict === "block" ? { forced: true as const } : {});
+const commitHint = (o: InstallOptions, lockfile: string, what: string, why = "get the same pinned content") =>
+  o.scope === "project" ? { next: `Commit ${lockfile} and ${what} so teammates ${why}.` } : {};
 
 function gate(v: VetResult, o: InstallOptions): void {
   if (v.verdict === "block" && !o.force) {
@@ -32,7 +52,7 @@ function gate(v: VetResult, o: InstallOptions): void {
         "Show the findings to the user. Only retry with force=true if the user explicitly insists after reviewing them.",
     );
   }
-  if (v.verdict === "review" && !o.acknowledgeRisk && !o.force) {
+  if (v.verdict === "review" && !o.acknowledgeRisk) {
     throw new Error(
       `${v.id} needs review (${v.reasons.join(" ")}). Show the findings to the user and retry with acknowledge_risk=true only after they approve.`,
     );
@@ -62,15 +82,13 @@ export async function readLock(scope: Scope, projectDir: string, client: Client 
 }
 
 async function writeLock(scope: Scope, projectDir: string, lock: Lockfile, client: Client = "claude"): Promise<void> {
-  const p = lockfilePath(scope, projectDir, client);
-  await mkdir(dirname(p), { recursive: true });
   const sorted: Lockfile = { version: 1, entries: Object.fromEntries(Object.entries(lock.entries).sort(([a], [b]) => a.localeCompare(b))) };
-  await writeFile(p, JSON.stringify(sorted, null, 2) + "\n");
+  await writeJson(lockfilePath(scope, projectDir, client), sorted);
 }
 
 const SKILL_DIR_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 
-export async function installSkill(refStr: string, sha: string, o: InstallOptions) {
+export const installSkill = serial(async (refStr: string, sha: string, o: InstallOptions) => {
   const ref = parseSkillRef(refStr);
   const id = refId(ref);
   const vet = await loadVet("skill", id, sha);
@@ -93,17 +111,18 @@ export async function installSkill(refStr: string, sha: string, o: InstallOption
 
   const exists = await stat(dest).then(() => true, () => false);
   const prev = lock.entries[key];
-  if (exists && !prev) {
+  // Same bytes with no lock entry is an install that stopped before the lockfile was written: adopt it.
+  if (exists && !prev && (await hashInstalledDir(dest).catch(() => undefined)) !== vet.contentHash) {
     throw new Error(`${dest} already exists and is not managed by skillscout. Not overwriting it.`);
   }
-  if (exists && prev && !o.force) {
+  if (exists && prev && !o.overwrite) {
     if (prev.source !== vet.source || prev.path !== vet.path) {
       throw new Error(
-        `${dest} holds a different skill (${prev.source}:${prev.path}). Ask the user; retry with force=true only if they want it replaced by ${vet.source}:${vet.path}.`,
+        `${dest} holds a different skill (${prev.source}:${prev.path}). Ask the user; retry with overwrite=true only if they want it replaced by ${vet.source}:${vet.path}.`,
       );
     }
     if ((await hashInstalledDir(dest).catch(() => undefined)) !== prev.contentHash) {
-      throw new Error(`${dest} was modified after install. Ask the user; retry with force=true only if they want those edits overwritten.`);
+      throw new Error(`${dest} was modified after install. Ask the user; retry with overwrite=true only if they want those edits overwritten.`);
     }
   }
 
@@ -129,14 +148,15 @@ export async function installSkill(refStr: string, sha: string, o: InstallOption
     verdict: vet.verdict,
     risk: vet.risk,
     installedAt: new Date().toISOString(),
-    ...(vet.verdict !== "allow" ? { acknowledgedRisk: true } : {}),
+    ...forced(vet),
   };
   lock.entries[key] = entry;
   await writeLock(o.scope, o.projectDir, lock, client);
-  return { client, installed: dest, name: dirName, sha: vet.sha, verdict: vet.verdict, lockfile: lockfilePath(o.scope, o.projectDir, client) };
-}
+  const lockfile = lockfilePath(o.scope, o.projectDir, client);
+  return { client, installed: dest, name: dirName, sha: vet.sha, verdict: vet.verdict, lockfile, ...commitHint(o, lockfile, dest) };
+});
 
-export async function installMcp(name: string, version: string, o: InstallOptions & { serverName?: string }) {
+export const installMcp = serial(async (name: string, version: string, o: InstallOptions & { serverName?: string }) => {
   const vet = await loadVet("mcp", name, version);
   if (!vet?.mcpInstall) throw new Error(`No vet result for ${name}@${version}. Run vet_mcp_server first and pass the version it returns.`);
   gate(vet, o);
@@ -162,7 +182,7 @@ export async function installMcp(name: string, version: string, o: InstallOption
     risk: vet.risk,
     installedAt: new Date().toISOString(),
     registryVersion: vet.registryVersion,
-    ...(vet.verdict !== "allow" ? { acknowledgedRisk: true } : {}),
+    ...forced(vet),
   };
   await writeLock(o.scope, o.projectDir, lock, client);
   const notes = [
@@ -172,6 +192,7 @@ export async function installMcp(name: string, version: string, o: InstallOption
     client === "codex" && o.scope === "project" ? "Codex loads .codex/config.toml only for trusted projects." : "",
     client !== "claude" ? `Restart ${CLIENT_NAME[client]} (or reload its MCP servers) to pick it up.` : "",
   ].filter(Boolean);
+  const lockfile = lockfilePath(o.scope, o.projectDir, client);
   return {
     client,
     installed: location,
@@ -180,9 +201,10 @@ export async function installMcp(name: string, version: string, o: InstallOption
     verdict: vet.verdict,
     requiredEnv: vet.mcpInstall.requiredEnv,
     note: notes.length ? notes.join(" ") : undefined,
-    lockfile: lockfilePath(o.scope, o.projectDir, client),
+    lockfile,
+    ...commitHint(o, lockfile, location),
   };
-}
+});
 
 /** Hash the files of an installed skill directory the same way fetchSkill does. */
 export async function hashInstalledDir(dir: string): Promise<string> {
@@ -203,7 +225,7 @@ export async function hashInstalledDir(dir: string): Promise<string> {
  * (unless force) skills whose files were changed after install, so local edits
  * are not silently thrown away.
  */
-export async function uninstall(kind: "skill" | "mcp" | "plugin", name: string, o: { scope: Scope; projectDir: string; client?: Client; force?: boolean }) {
+export const uninstall = serial(async (kind: "skill" | "mcp" | "plugin", name: string, o: { scope: Scope; projectDir: string; client?: Client; force?: boolean }) => {
   const client = o.client ?? "claude";
   const key = `${kind}:${name}`;
   const lock = await readLock(o.scope, o.projectDir, client);
@@ -245,7 +267,7 @@ export async function uninstall(kind: "skill" | "mcp" | "plugin", name: string, 
   delete lock.entries[key];
   await writeLock(o.scope, o.projectDir, lock, client);
   return { client, removed, key, ...(note ? { note } : {}) };
-}
+});
 
 // ---- plugins --------------------------------------------------------------
 
@@ -270,11 +292,7 @@ async function writeMarketplace(): Promise<void> {
     }
     plugins.push({ name: n, source: `./plugins/${n}`, description: description.slice(0, 300) });
   }
-  await mkdir(join(dir, ".claude-plugin"), { recursive: true });
-  await writeFile(
-    join(dir, ".claude-plugin", "marketplace.json"),
-    JSON.stringify({ name: MARKETPLACE, owner: { name: "skillscout (vetted local copies)" }, plugins }, null, 2) + "\n",
-  );
+  await writeJson(join(dir, ".claude-plugin", "marketplace.json"), { name: MARKETPLACE, owner: { name: "skillscout (vetted local copies)" }, plugins });
 }
 
 /** Whether a lockfile pins `key`. One that cannot be read counts as pinning it, so a shared copy is never deleted on a guess. */
@@ -315,7 +333,7 @@ async function claude(args: string[], cwd?: string): Promise<string> {
   }
 }
 
-export async function installPlugin(refStr: string, sha: string, o: InstallOptions) {
+export const installPlugin = serial(async (refStr: string, sha: string, o: InstallOptions) => {
   if ((o.client ?? "claude") !== "claude") throw new Error("Plugins are a Claude Code feature; there is nothing to install them into for Codex or Cursor. Look for the same thing as a skill or MCP server.");
   const ref = parsePluginRef(refStr);
   const id = `${ref.owner}/${ref.repo}:${ref.path ?? ""}`;
@@ -343,9 +361,9 @@ export async function installPlugin(refStr: string, sha: string, o: InstallOptio
         `${dest} holds a different version of ${name}, pinned by ${others.join(", ")}. The copy is shared: install that same sha here, or uninstall the plugin there first.`,
       );
     }
-    if (!lock.entries[key] && !o.force) {
+    if (!lock.entries[key] && !o.overwrite) {
       throw new Error(
-        `${dest} exists with different content and no lockfile skillscout knows of records it (a failed earlier install, or another project's). Ask the user; retry with force=true only if they want it replaced.`,
+        `${dest} exists with different content and no lockfile skillscout knows of records it (a failed earlier install, or another project's). Ask the user; retry with overwrite=true only if they want it replaced.`,
       );
     }
   }
@@ -373,11 +391,11 @@ export async function installPlugin(refStr: string, sha: string, o: InstallOptio
     verdict: vet.verdict,
     risk: vet.risk,
     installedAt: new Date().toISOString(),
-    ...(vet.verdict !== "allow" ? { acknowledgedRisk: true } : {}),
+    ...forced(vet),
   };
   await writeLock(o.scope, o.projectDir, lock);
   const refs = (await readFile(refsPath(), "utf8").then(JSON.parse).catch(() => ({}))) as Record<string, string[]>;
-  await writeFile(refsPath(), JSON.stringify({ ...refs, [name]: [...others, own] }, null, 2) + "\n");
+  await writeJson(refsPath(), { ...refs, [name]: [...others, own] });
   return {
     installed: `${name}@${MARKETPLACE}`,
     copy: dest,
@@ -387,6 +405,7 @@ export async function installPlugin(refStr: string, sha: string, o: InstallOptio
       o.scope === "project"
         ? "Project scope records the plugin in .claude/settings.json, but the pinned copy lives in your home directory, so teammates need to install it themselves."
         : "Restart Claude Code (or run /plugin) to load it.",
-    lockfile: lockfilePath(o.scope, o.projectDir),
+    lockfile: own,
+    ...commitHint(o, own, join(resolve(o.projectDir), ".claude", "settings.json"), "can install the same pinned sha"),
   };
-}
+});

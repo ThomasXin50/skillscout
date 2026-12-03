@@ -128,7 +128,8 @@ export interface LockEntry {
   verdict: Verdict;
   risk: RiskLevel;
   installedAt: string;
-  acknowledgedRisk?: boolean;
+  /** Set when the verdict was "block" and the user forced the install. (Lockfiles from before 0.3.0 carry `acknowledgedRisk` instead; it is ignored.) */
+  forced?: true;
   registryVersion?: string;
 }
 
