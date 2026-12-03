@@ -1,4 +1,4 @@
-import { describeInvisible, INVISIBLE, sanitize } from "../sanitize.js";
+import { sanitize, scanInvisible, stripInvisible, type InvisibleScan } from "../sanitize.js";
 import { parseFrontmatter } from "../fetchSkill.js";
 import { SEVERITY_ORDER, type Finding, type Severity } from "../types.js";
 
@@ -9,6 +9,8 @@ interface LineRule {
   pattern: RegExp;
   /** Restrict to instruction files (markdown) or code files. Default: all text. */
   scope?: "markdown" | "code";
+  /** The pattern needs a non-ASCII character to match, so pure-ASCII lines are not tried at all. */
+  nonAscii?: boolean;
   /** Grade a match in context: return a different severity, or null to drop it. */
   adjust?: (line: string, isMd: boolean) => Severity | null;
 }
@@ -24,6 +26,19 @@ function gradePipe(line: string, isMd: boolean): Severity | null {
   if (!isMd || /:\/\/(?!localhost)[^\s]*http:|\bhttp:\/\//i.test(line) || RAW_IP.test(line) || SHADY_HOST.test(line)) return "critical";
   return "medium";
 }
+
+/**
+ * A Latin letter directly next to a Cyrillic one: any word mixing the two has such a pair,
+ * and a word wholly in one script has none, so Russian prose passes. Greek is narrower
+ * because docs write μm, Δt, 2πr and kΩ: a Greek letter counts only with Latin on both
+ * sides, or when it is a Latin look-alike (ο, Α, Ρ, ...) beside two Latin letters.
+ */
+// omicron, Omicron, iota, kappa, upsilon, nu, then the capitals drawn like Latin A B E Z H I K M N P T Y X (escaped: they are indistinguishable in source).
+const GREEK_LOOKALIKE = "[\\u03BF\\u039F\\u03B9\\u03BA\\u03C5\\u03BD\\u0391\\u0392\\u0395\\u0396\\u0397\\u0399\\u039A\\u039C\\u039D\\u03A1\\u03A4\\u03A5\\u03A7]";
+const MIXED_SCRIPT = new RegExp(
+  `\\p{Script=Latin}\\p{Script=Cyrillic}|\\p{Script=Cyrillic}\\p{Script=Latin}|\\p{Script=Latin}\\p{Script=Greek}+\\p{Script=Latin}|${GREEK_LOOKALIKE}\\p{Script=Latin}{2}|\\p{Script=Latin}{2}${GREEK_LOOKALIKE}`,
+  "u",
+);
 
 /**
  * Line-level rules. These are deliberately conservative patterns: they flag
@@ -98,6 +113,9 @@ export const LINE_RULES: LineRule[] = [
 
   // --- Supply chain ---
   { id: "global-install", severity: "low", message: "Installs packages globally or from a URL", pattern: /\bnpm\s+(i|install)\s+(-g|--global)\b|\bpip3?\s+install\s+(?!-r\b)[^\n]*(git\+|https?:\/\/)|\bnpx\s+-y\s+[a-z@]/i },
+
+  // --- Homoglyphs ---
+  { id: "mixed-script", severity: "medium", message: "A word mixes Latin with look-alike Cyrillic or Greek letters", pattern: MIXED_SCRIPT, nonAscii: true },
 ];
 
 const MARKDOWN = /\.(md|mdx|markdown|txt)$/i;
@@ -228,6 +246,49 @@ function logicalUnits(lines: string[]): ScanUnit[] {
   return units;
 }
 
+const NON_ASCII = /[^\x00-\x7F]/;
+
+/**
+ * The forms of a line the rules are matched against: invisible characters stripped,
+ * and, when it differs, the NFKC form, which folds mathematical, fullwidth and other
+ * compatibility letters to the plain ones the patterns are written for. Both are
+ * tried because NFKC can also undo a match (an ellipsis becomes three full stops).
+ * Findings still quote the line as written.
+ */
+function matchForms(line: string): string[] {
+  if (!NON_ASCII.test(line)) return [line];
+  const clean = stripInvisible(line);
+  const norm = clean.normalize("NFKC");
+  return norm === clean ? [clean] : [clean, norm];
+}
+
+const RAISED: Record<Severity, Severity> = { info: "low", low: "medium", medium: "high", high: "critical", critical: "critical" };
+
+/**
+ * Line rules over text that was spelled in tag characters. It is addressed to the
+ * model and hidden from the reader, so every rule applies whatever the file type,
+ * and a match counts one severity higher than the same words in plain sight.
+ */
+function decodedFindings(path: string, text: string, decoded: InvisibleScan["decoded"]): Finding[] {
+  const worst = new Map<string, Finding>();
+  for (const d of decoded) {
+    const lineNo = lineOf(text, d.index);
+    for (const part of d.text.split("\n")) {
+      const line = part.slice(0, LONG_LINE);
+      for (const rule of LINE_RULES) {
+        if (rule.id === "network" || rule.nonAscii || !rule.pattern.test(line)) continue; // decoded text is ASCII
+        const base = rule.adjust ? rule.adjust(line, true) : rule.severity;
+        if (base === null) continue;
+        const severity = RAISED[base];
+        const prev = worst.get(rule.id);
+        if (prev && SEVERITY_ORDER[prev.severity] >= SEVERITY_ORDER[severity]) continue;
+        worst.set(rule.id, { rule: `decoded:${rule.id}`, severity, file: path, line: lineNo, message: `In hidden tag-character text: ${rule.message}`, excerpt: sanitize(line, 120) });
+      }
+    }
+  }
+  return [...worst.values()];
+}
+
 export function scanFiles(files: ScanInput[]): Finding[] {
   const findings: Finding[] = [];
   const networkFiles = new Set<string>();
@@ -251,10 +312,19 @@ export function scanFiles(files: ScanInput[]): Finding[] {
     const isMd = MARKDOWN.test(f.path);
 
     // Hidden characters: the classic way to smuggle instructions past a human reviewer.
-    const invisible = describeInvisible(text.replace(/^\uFEFF/, ""));
-    if (invisible.length) {
-      const sev: Severity = invisible.some((c) => /^U\+(202[A-E]|206[6-9]|E00)/.test(c)) ? "high" : "medium";
-      findings.push({ rule: "hidden-unicode", severity: sev, file: f.path, message: "Contains invisible/bidi control characters", excerpt: invisible.slice(0, 8).join(" ") });
+    // Ordinary emoji sequences (ZWJ, one variation selector, subdivision flags) are not reported.
+    const hidden = scanInvisible(text.replace(/^\uFEFF/, ""));
+    if (hidden.codePoints.length) {
+      // Tag characters spell ASCII nobody sees: show what they say, and hold it to the same rules as visible text.
+      const spelled = sanitize(hidden.decoded.map((d) => d.text).join(" "), 160);
+      findings.push({
+        rule: "hidden-unicode",
+        severity: hidden.severe ? "high" : "medium",
+        file: f.path,
+        message: spelled ? "Contains invisible tag characters that spell out hidden text" : "Contains invisible/bidi control characters",
+        excerpt: hidden.codePoints.slice(0, 8).join(" ") + (spelled ? ` | hidden text: ${spelled}` : ""),
+      });
+      findings.push(...decodedFindings(f.path, text, hidden.decoded));
     }
 
     if (isMd) {
@@ -276,10 +346,13 @@ export function scanFiles(files: ScanInput[]): Finding[] {
 
     // Physical lines, plus one extra unit per backslash-continued group (see logicalUnits).
     const units = logicalUnits(text.split(/\r?\n/));
-    // Long lines (minified bundles) are scanned in windows; strip invisibles once per line, not once per rule.
-    const longLines = new Map<number, string>();
+    // What the rules match, worked out once per line, not once per rule (see matchForms).
+    const forms: string[][] = [];
+    const ascii: boolean[] = [];
     for (let i = 0; i < units.length; i++) {
       const { text: line, line: lineNo, joined } = units[i]!;
+      forms.push(matchForms(line.length > MAX_LINE_SCAN ? line.slice(0, MAX_LINE_SCAN) : line));
+      ascii.push(!NON_ASCII.test(forms[i]![0]!));
       if (line.length <= LONG_LINE) continue;
       if (line.length > MAX_LINE_SCAN) {
         findings.push({
@@ -292,7 +365,6 @@ export function scanFiles(files: ScanInput[]): Finding[] {
             : `Not scanned: line ${lineNo} is ${line.length} chars; only the first ${MAX_LINE_SCAN} were checked`,
         });
       }
-      longLines.set(i, line.slice(0, MAX_LINE_SCAN).replace(INVISIBLE, ""));
     }
     for (const rule of LINE_RULES) {
       if (rule.scope === "markdown" && !isMd) continue;
@@ -300,31 +372,27 @@ export function scanFiles(files: ScanInput[]): Finding[] {
       let worst: Finding | undefined; // one finding per rule per file: the most severe hit
       for (let i = 0; i < units.length; i++) {
         const { text: line, line: lineNo } = units[i]!;
-        const long = longLines.get(i);
-        if (long !== undefined) {
-          const hit = scanLongLine(rule, long, isMd);
-          if (!hit) continue;
-          if (rule.id === "network") {
-            networkFiles.add(f.path);
-            break;
+        if (rule.nonAscii && ascii[i]) continue;
+        // Long lines (minified bundles) are scanned in windows.
+        const long = line.length > LONG_LINE;
+        let hit: { severity: Severity; excerpt: string } | undefined;
+        for (const form of forms[i]!) {
+          let h: typeof hit;
+          if (long) h = scanLongLine(rule, form, isMd);
+          else if (rule.pattern.test(form)) {
+            const severity = rule.adjust && rule.id !== "network" ? rule.adjust(form, isMd) : rule.severity;
+            if (severity !== null) h = { severity, excerpt: line };
           }
-          if (!worst || SEVERITY_ORDER[hit.severity] > SEVERITY_ORDER[worst.severity]) {
-            worst = { rule: rule.id, severity: hit.severity, file: f.path, line: lineNo, message: rule.message, excerpt: sanitize(hit.excerpt, 120) };
-            if (hit.severity === rule.severity) break;
-          }
-          continue;
+          if (h && (!hit || SEVERITY_ORDER[h.severity] > SEVERITY_ORDER[hit.severity])) hit = h;
         }
-        const clean = line.replace(INVISIBLE, "");
-        if (!rule.pattern.test(clean)) continue;
+        if (!hit) continue;
         if (rule.id === "network") {
           networkFiles.add(f.path);
           break;
         }
-        const severity = rule.adjust ? rule.adjust(clean, isMd) : rule.severity;
-        if (severity === null) continue;
-        if (!worst || SEVERITY_ORDER[severity] > SEVERITY_ORDER[worst.severity]) {
-          worst = { rule: rule.id, severity, file: f.path, line: lineNo, message: rule.message, excerpt: sanitize(line, 120) };
-          if (severity === rule.severity) break;
+        if (!worst || SEVERITY_ORDER[hit.severity] > SEVERITY_ORDER[worst.severity]) {
+          worst = { rule: rule.id, severity: hit.severity, file: f.path, line: lineNo, message: rule.message, excerpt: sanitize(hit.excerpt, 120) };
+          if (hit.severity === rule.severity) break;
         }
       }
       if (worst) {
