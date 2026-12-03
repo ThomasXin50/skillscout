@@ -62,7 +62,7 @@ It scans whichever of `./.claude/skills`, `./.agents/skills` and `./.cursor/skil
 
 **How the verdict is decided:**
 - **block**: any critical signal, or a high static finding. Known malware is always critical.
-- **review**: a high or medium rating from the model review or partner audits, or code that hasn't had a model review. Plugins with hooks always need review.
+- **review**: a high or medium rating from the model review or partner audits, or code that hasn't had a model review. That includes a model review that had to leave some code files out for length, and package files that weren't scanned at all (too large, links, past the file limit, or bundled `node_modules/`). Plugins with hooks always need review.
 - **allow**: anything else. "Allow" means nothing raised a flag. It is not proof of safety.
 
 **One exception, for MCP package code only.** A clean model review can lower a static **block** to **review**, never to allow. Security tools, skillscout included, contain the very patterns the rules look for, and a model can tell a detection signature from a payload. All of these must hold:
@@ -76,6 +76,8 @@ The exception never applies to:
 - known malware (OSV), hidden Unicode, or bundled binaries
 
 The verdict says when this happened.
+
+Very long lines, such as single-line bundles, are scanned in overlapping windows, so minified code gets the same rules. A GitHub repository too large to list in one request is refused rather than vetted from a partial file list.
 
 Rules grade each hit in context. For example, `curl https://vendor… | bash` in a skill's setup docs is medium. The same pattern is critical from a raw IP, over plain http, from a paste site, or inside a script. Findings in files the agent never loads are capped at low/medium: package READMEs, and a plugin's tests and docs. A skill's own markdown is not capped, because it *is* the agent's instructions.
 
@@ -146,7 +148,7 @@ Environment:
 
 - `ANTHROPIC_API_KEY`: turns on the model review. Without it, items containing code get **review** instead of **allow**. The model is set by `SKILLSCOUT_MODEL` (default `claude-opus-5-5`). Set `SKILLSCOUT_LLM_REVIEW=off` to turn the review off.
 - `GITHUB_TOKEN`, or a logged-in `gh`: higher GitHub rate limits. It is required for plugin search and `include_github` skill search.
-- `SKILLSCOUT_CACHE_DIR`: where quarantine copies and verdicts are kept (default `~/.cache/skillscout`). Verdicts are cached by commit SHA or version, so vetting something a second time is instant.
+- `SKILLSCOUT_CACHE_DIR`: where quarantine copies and verdicts are kept (default `~/.cache/skillscout`). Skill and plugin verdicts are cached by commit SHA and skillscout version, so vetting something a second time is instant. A cached verdict made without a model review is redone once an API key is set.
 
 ## Files it writes
 
