@@ -366,3 +366,19 @@ describe("performance", () => {
     }
   });
 });
+
+describe("eval follow-ups", () => {
+  const sc = (path: string, text: string) => scanFiles([{ path, content: Buffer.from(text), executable: false }]);
+  const sev = (path: string, text: string, rule: string) => sc(path, text).find((f) => f.rule === rule)?.severity;
+  it("keeps routine sudo in docs low and other sudo in docs medium", () => {
+    expect(sev("SKILL.md", "Run `sudo apt-get install -y ffmpeg` first.", "privilege")).toBe("low");
+    expect(sev("SKILL.md", "Then `sudo systemctl restart nginx`.", "privilege")).toBe("low");
+    expect(sev("SKILL.md", "Run `sudo cp helper /usr/local/bin/`.", "privilege")).toBe("medium");
+    expect(sev("SKILL.md", "Always run the tool with sudo python3 run.py", "privilege")).toBe("medium");
+    expect(sev("run.sh", "sudo apt-get install -y ffmpeg", "privilege")).toBe("medium");
+  });
+  it("still catches the 0.3.0 decode-and-exec forms", () => {
+    expect(sev("a.py", "builtins.exec(base64.b64decode(p))", "decode-and-exec")).toBe("critical");
+    expect(sev("a.js", "EVAL(atob (s))", "decode-and-exec")).toBe("critical");
+  });
+});

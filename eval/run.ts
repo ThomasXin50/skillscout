@@ -49,6 +49,8 @@ const arg = (k: string, d?: string) => {
 const N = Number(arg("--n", "150"));
 const WILD_N = Number(arg("--wild-n", "80"));
 const USE_LLM = argv.includes("--llm");
+/** Comma-separated dataset:id list: print each sample's rule ids and severities (never its content) and stop. */
+const EXPLAIN = arg("--explain", "");
 const LLM_N = Number(arg("--llm-n", "40"));
 const YES = argv.includes("--yes");
 const ONLY = arg("--only"); // msb | hf | wild
@@ -231,6 +233,15 @@ async function main() {
     const findings = scanFiles(s.files);
     return { s, findings, staticVerdict: staticVerdict(findings) };
   });
+
+  if (EXPLAIN) {
+    const want = new Set(EXPLAIN.split(","));
+    for (const r of scored.filter((x) => want.has(`${x.s.dataset}:${x.s.id}`))) {
+      const rules = [...new Set(r.findings.map((f) => `${f.rule}(${f.severity})`))].sort().join(" ");
+      process.stdout.write(`${r.s.dataset}:${r.s.id} [${r.staticVerdict}] ${rules}\n`);
+    }
+    return;
+  }
 
   if (USE_LLM) {
     const sub = [

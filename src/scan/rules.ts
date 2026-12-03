@@ -20,6 +20,8 @@ interface LineRule {
   needs?: RegExp;
 }
 
+/** `sudo` that docs ask for all the time: package installs and service control. Anything else in docs stays medium. */
+const ROUTINE_SUDO = /\bsudo\s+(-[a-zA-Z]+\s+)*(apt(-get)?|yum|dnf|pacman|zypper|apk|snap|port|dpkg|rpm|gem|pip3?|npm|pnpm|yarn|corepack|systemctl|service|launchctl|make\s+install|usermod|groupadd)\b/;
 const URLISH = /:\/\/|\b[a-z0-9-]+\.(sh|io|com|dev|org|net|ai|app|run|xyz|top|ru|cn)\b/i;
 const RAW_IP = /\b(\d{1,3}\.){3}\d{1,3}\b/;
 const RAW_IP_URL = /\bhttps?:\/\/(?!127\.0\.0\.1|0\.0\.0\.0)(\d{1,3}\.){3}\d{1,3}(?::\d+)?/;
@@ -131,6 +133,8 @@ export const LINE_RULES: LineRule[] = [
       "i",
     ),
   },
+  // The 0.3.0 form, kept as a floor: `X.exec(base64…)`, upper case and `atob ` without a parenthesis.
+  { id: "decode-and-exec", severity: "critical", message: "Decodes base64 and executes the result", pattern: /eval\s*\(\s*(atob|Buffer\.from|base64\.b64decode|bytes\.fromhex)|exec\s*\(\s*(base64\.b64decode|zlib\.decompress|codecs\.decode)/i },
   {
     // Case-sensitive: `Function(` is the constructor, `function (` is not.
     id: "decode-and-exec",
@@ -230,7 +234,7 @@ export const LINE_RULES: LineRule[] = [
     // The whole of /, ~, $HOME or a top-level system directory; not /app/dist or /opt/tool/cache.
     pattern: /\brm\s+-[a-z]*r[a-z]*\s+(--?[a-z-]*\s+)*["']?(\/\*?|(~|\$\{?HOME\}?)["']?(\/\*?)?|\/(etc|usr|bin|sbin|lib|lib64|boot|dev|proc|sys|var|home|root|opt|Users|System|Library|Applications|private)\/?\*?)["']?(?=\s|$|[;&|)])/i,
   },
-  { id: "privilege", severity: "medium", message: "Uses sudo or world-writable permissions", pattern: /\bsudo\s+(?!-n\s+true)|\bchmod\s+(-R\s+)?(777|a\+w|o\+w)\b/i, adjust: (line, isMd) => (isMd && !/\bchmod\s/i.test(line) ? "low" : "medium") },
+  { id: "privilege", severity: "medium", message: "Uses sudo or world-writable permissions", pattern: /\bsudo\s+(?!-n\s+true)|\bchmod\s+(-R\s+)?(777|a\+w|o\+w)\b/i, adjust: (line, isMd) => (isMd && !/\bchmod\s/i.test(line) && ROUTINE_SUDO.test(line) ? "low" : "medium") },
   { id: "disable-security", severity: "high", message: "Disables OS security controls", pattern: /\bspctl\s+--master-disable|\bcsrutil\s+disable|xattr\s+-[a-z]*d[a-z]*\s+com\.apple\.quarantine|Set-MpPreference\s+-Disable|setenforce\s+0/i },
 
   // --- Network / exfiltration indicators (combined later) ---
