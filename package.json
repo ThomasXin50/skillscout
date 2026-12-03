@@ -1,7 +1,7 @@
 {
   "name": "skillscout",
   "version": "0.1.2",
-  "description": "Find, security-vet and pin-install Claude Code skills, MCP servers and plugins for a project",
+  "description": "Find, security-vet and pin-install agent skills, MCP servers and plugins for Claude Code, Codex and Cursor",
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
@@ -14,6 +14,8 @@
   "keywords": [
     "mcp",
     "claude-code",
+    "codex",
+    "cursor",
     "skills",
     "security",
     "mcp-server"
@@ -24,6 +26,7 @@
     "@anthropic-ai/sdk": "^1.16.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "semver": "^7.8.6",
+    "smol-toml": "^1.9.1",
     "undici": "^8.14.0",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"

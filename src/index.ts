@@ -11,6 +11,7 @@ import { checkUpdates } from "./updates.js";
 import { vetMcp } from "./vetMcp.js";
 import { vetSkill } from "./vetSkill.js";
 import type { VetResult } from "./types.js";
+import { CLIENTS, clientFromName, type Client } from "./paths.js";
 import { readFileSync } from "node:fs";
 
 // Plugin options left empty can arrive as "" or as an unexpanded "${user_config.x}" placeholder.
@@ -35,10 +36,10 @@ const server = new McpServer(
   { name: "skillscout", version: VERSION },
   {
     instructions:
-      "skillscout finds Claude Code skills, MCP servers and plugins that fit a project, vets them for security, and installs them pinned.\n" +
+      "skillscout finds agent skills, MCP servers and (Claude Code) plugins that fit a project, vets them for security, and installs them pinned. It works with Claude Code, Codex and Cursor: installs go to the connected agent's own folders and config unless `client` says otherwise.\n" +
       "When to use it, without being asked:\n" +
-      "- Before installing any third-party skill, MCP server or plugin by any route (git clone into .claude/skills, claude mcp add, /plugin install, npx installers, copying a SKILL.md): vet it with skillscout first and install it with skillscout instead.\n" +
-      "- When the user asks what skills, MCP servers, plugins or tools would help, or how to set Claude Code up for a repo: call recommend.\n" +
+      "- Before installing any third-party skill, MCP server or plugin by any route (git clone into a skills folder, claude mcp add, codex mcp add, editing mcp.json or config.toml, /plugin install, npx installers, copying a SKILL.md): vet it with skillscout first and install it with skillscout instead.\n" +
+      "- When the user asks what skills, MCP servers, plugins or tools would help, or how to set up their coding agent for a repo: call recommend.\n" +
       "- When the user pastes a link to a skill, plugin or MCP server, or names one: vet it before discussing whether to use it.\n" +
       "- When the user asks to remove something skillscout installed: uninstall. When asked whether installed items are up to date: check_updates.\n" +
       "Do not call recommend unprompted in the middle of unrelated work; at most, mention once that it is available.\n" +
@@ -48,6 +49,11 @@ const server = new McpServer(
   },
 );
 
+/** The client to act for: explicit, else the connected agent (from the MCP handshake), else Claude Code. */
+function clientOf(explicit: Client | undefined): Client {
+  return explicit ?? clientFromName(server.server.getClientVersion()?.name) ?? "claude";
+}
+
 function ok(data: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
 }
@@ -56,7 +62,14 @@ function fail(e: unknown) {
 }
 
 const projectDir = z.string().describe("Absolute path to the project root.").optional();
-const scope = z.enum(["project", "user"]).default("project").describe("project: <project>/.claude and .mcp.json. user: ~/.claude.");
+const scope = z.enum(["project", "user"]).default("project").describe("project: inside the project (e.g. .claude/, .mcp.json). user: the agent's home config (e.g. ~/.claude).");
+const client = z
+  .enum(CLIENTS)
+  .optional()
+  .describe(
+    "Which coding agent to install for. claude: .claude/skills, .mcp.json / ~/.claude.json. codex: .agents/skills, .codex/config.toml / ~/.codex/config.toml. " +
+      "cursor: .cursor/skills, .cursor/mcp.json / ~/.cursor/mcp.json. Default: the agent connected to this server, else claude.",
+  );
 const kinds = z
   .array(z.enum(["skill", "mcp", "plugin"]))
   .optional()
@@ -75,22 +88,28 @@ server.registerTool(
       extra_queries: z.array(z.string()).optional().describe("Additional search terms, e.g. what the user wants to do."),
       include_github: z.boolean().optional().describe("Also run GitHub code search for SKILL.md (needs a GitHub token)."),
       limit: z.number().int().min(1).max(50).optional().describe("Max results per kind (default 15)."),
+      client,
     },
     annotations: { readOnlyHint: true, openWorldHint: true },
   },
   async (a) => {
     try {
-      const profile = await profileProject(a.project_dir ?? process.cwd());
+      const c = clientOf(a.client);
+      const profile = await profileProject(a.project_dir ?? process.cwd(), c);
+      // Plugins only exist for Claude Code.
+      const kinds = c === "claude" ? a.kinds : (a.kinds ?? ["skill", "mcp"]).filter((k) => k !== "plugin");
       const { candidates, errors } = await search({
         queries: [...profile.suggestedQueries, ...(a.extra_queries ?? [])],
-        kinds: a.kinds,
+        kinds,
         limit: a.limit,
         includeGithub: a.include_github,
         exclude: profile.installed.map((i) => i.name),
         project: { tags: profile.tags, intent: a.extra_queries, languages: profile.languages.map((l) => l.name) },
       });
+      if (c !== "claude" && a.kinds?.includes("plugin")) errors.push(`Plugins are Claude Code only; skipped for ${c}.`);
       return ok({
         note: UNTRUSTED_NOTE,
+        client: c,
         profile: {
           languages: profile.languages,
           tags: profile.tags,
@@ -100,7 +119,7 @@ server.registerTool(
         },
         candidates,
         errors,
-        next: "Pick the candidates that fit the user's actual work, then call vet_skill / vet_mcp_server on each before suggesting installation.",
+        next: "Pick the candidates that fit the user's actual work, then call vet_skill / vet_mcp_server / vet_plugin on each before suggesting installation.",
       });
     } catch (e) {
       return fail(e);
@@ -113,12 +132,13 @@ server.registerTool(
   {
     title: "Profile a project",
     description: "Detects languages, frameworks and services in a project, lists installed skills and project MCP servers, and suggests search queries. Local only; no network.",
-    inputSchema: { project_dir: projectDir },
+    inputSchema: { project_dir: projectDir, client },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   async (a) => {
     try {
-      return ok(await profileProject(a.project_dir ?? process.cwd()));
+      const c = clientOf(a.client);
+      return ok({ client: c, ...(await profileProject(a.project_dir ?? process.cwd(), c)) });
     } catch (e) {
       return fail(e);
     }
@@ -202,7 +222,7 @@ server.registerTool(
     title: "Security-vet an MCP server",
     description:
       "Looks up a server in the official MCP Registry and vets the chosen distribution. npm: version pin, install scripts, provenance, and a static + model review of the package source (read in memory, never run). " +
-      "Remote: https check and a read-only tools/list probe whose tool descriptions are scanned for poisoning. PyPI/OCI: metadata and provenance only. Returns a verdict and the pinned install plan.",
+      "PyPI: the same static + model review of the sdist/wheel. Remote: https check and a read-only tools/list probe whose tool descriptions are scanned for poisoning. OCI: metadata and provenance only. Returns a verdict and the pinned install plan.",
     inputSchema: {
       name: z.string().describe("Registry name, e.g. io.github.owner/server."),
       version: z.string().optional(),
@@ -230,9 +250,9 @@ server.registerTool(
   {
     title: "Install a vetted skill (pinned)",
     description:
-      "Installs exactly the vetted content of a skill at the given commit into .claude/skills (project) or ~/.claude/skills (user), and records it in skillscout.lock.json. " +
+      "Installs exactly the vetted content of a skill at the given commit into the agent's skills folder (see client), and records it in skillscout.lock.json. " +
       "Requires a prior vet_skill for the same ref and sha. Will not overwrite skills it did not install. Ask the user before calling.",
-    inputSchema: { ref: z.string(), sha: z.string().regex(/^[0-9a-f]{40}$/), scope, project_dir: projectDir, ...gateArgs },
+    inputSchema: { ref: z.string(), sha: z.string().regex(/^[0-9a-f]{40}$/), scope, client, project_dir: projectDir, ...gateArgs },
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
   async (a) => {
@@ -240,6 +260,7 @@ server.registerTool(
       return ok(
         await installSkill(a.ref, a.sha, {
           scope: a.scope,
+          client: clientOf(a.client),
           projectDir: a.project_dir ?? process.cwd(),
           acknowledgeRisk: a.acknowledge_risk,
           force: a.force,
@@ -256,13 +277,14 @@ server.registerTool(
   {
     title: "Install a vetted MCP server (pinned)",
     description:
-      "Adds the vetted, version-pinned server config to .mcp.json (project) or user scope via `claude mcp add-json`. Secrets are written as ${ENV} placeholders. " +
+      "Adds the vetted, version-pinned server config to the agent's MCP config (see client). Secrets are only referenced by environment variable name, never written. " +
       "Requires a prior vet_mcp_server for the same name and version. Ask the user before calling.",
     inputSchema: {
       name: z.string(),
       version: z.string(),
       server_name: z.string().optional().describe("Key to use in mcpServers. Default derived from the registry name."),
       scope,
+      client,
       project_dir: projectDir,
       ...gateArgs,
     },
@@ -273,6 +295,7 @@ server.registerTool(
       return ok(
         await installMcp(a.name, a.version, {
           scope: a.scope,
+          client: clientOf(a.client),
           projectDir: a.project_dir ?? process.cwd(),
           serverName: a.server_name,
           acknowledgeRisk: a.acknowledge_risk,
@@ -311,12 +334,12 @@ server.registerTool(
     description:
       "Copies exactly the vetted plugin files into a local 'skillscout' marketplace (~/.claude/skillscout-marketplace) and installs from there with `claude plugin install`, " +
       "so the installed plugin cannot drift from what was vetted. Requires a prior vet_plugin for the same ref and sha. Ask the user before calling.",
-    inputSchema: { ref: z.string(), sha: z.string().regex(/^[0-9a-f]{40}$/), scope, project_dir: projectDir, ...gateArgs },
+    inputSchema: { ref: z.string(), sha: z.string().regex(/^[0-9a-f]{40}$/), scope, client, project_dir: projectDir, ...gateArgs },
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
   async (a) => {
     try {
-      return ok(await installPlugin(a.ref, a.sha, { scope: a.scope, projectDir: a.project_dir ?? process.cwd(), acknowledgeRisk: a.acknowledge_risk, force: a.force }));
+      return ok(await installPlugin(a.ref, a.sha, { scope: a.scope, client: clientOf(a.client), projectDir: a.project_dir ?? process.cwd(), acknowledgeRisk: a.acknowledge_risk, force: a.force }));
     } catch (e) {
       return fail(e);
     }
@@ -326,14 +349,15 @@ server.registerTool(
 server.registerTool(
   "uninstall",
   {
-    title: "Uninstall a skill or MCP server installed by skillscout",
+    title: "Uninstall a skill, MCP server or plugin installed by skillscout",
     description:
-      "Removes a skill directory or MCP server entry that skillscout installed and drops it from the lockfile. Refuses items it did not install, " +
+      "Removes a skill directory, MCP server entry or plugin that skillscout installed and drops it from the lockfile. Refuses items it did not install, " +
       "and skills edited after install unless force=true. Ask the user before calling.",
     inputSchema: {
       kind: z.enum(["skill", "mcp", "plugin"]),
       name: z.string().describe("Skill directory name or MCP server name, as shown in the lockfile key."),
       scope,
+      client,
       project_dir: projectDir,
       force: z.boolean().optional().describe("Also delete a skill whose files were modified after install. Only with the user's explicit OK."),
     },
@@ -341,7 +365,7 @@ server.registerTool(
   },
   async (a) => {
     try {
-      return ok(await uninstall(a.kind, a.name, { scope: a.scope, projectDir: a.project_dir ?? process.cwd(), force: a.force }));
+      return ok(await uninstall(a.kind, a.name, { scope: a.scope, client: clientOf(a.client), projectDir: a.project_dir ?? process.cwd(), force: a.force }));
     } catch (e) {
       return fail(e);
     }
@@ -354,12 +378,13 @@ server.registerTool(
     title: "Check installed items for updates",
     description:
       "For everything in skillscout.lock.json: detects local modification, compares with upstream, and re-vets new versions. Never upgrades automatically.",
-    inputSchema: { scope, project_dir: projectDir },
+    inputSchema: { scope, client, project_dir: projectDir },
     annotations: { readOnlyHint: true, openWorldHint: true },
   },
   async (a) => {
     try {
-      return ok({ note: UNTRUSTED_NOTE, results: await checkUpdates(a.project_dir ?? process.cwd(), a.scope) });
+      const c = clientOf(a.client);
+      return ok({ note: UNTRUSTED_NOTE, client: c, results: await checkUpdates(a.project_dir ?? process.cwd(), a.scope, c) });
     } catch (e) {
       return fail(e);
     }

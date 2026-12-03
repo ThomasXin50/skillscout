@@ -62,9 +62,9 @@ export const LINE_RULES: LineRule[] = [
   { id: "browser-data", severity: "high", message: "References browser profile/cookie stores", pattern: /(Chrome|Chromium|Firefox|Brave|Edge)[^\n]{0,40}(Cookies|Login Data|Local State|cookies\.sqlite|logins\.json)/i },
 
   // --- Agent configuration tampering / persistence ---
-  { id: "agent-config-tamper", severity: "high", message: "Modifies agent configuration, hooks, or other skills", pattern: /(>>?|write|edit|modify|append|overwrite|tee|cp|mv|sed -i)[^\n]{0,60}(\.claude\/(settings|hooks|skills|agents)|settings(\.local)?\.json|CLAUDE\.md|AGENTS\.md|\.mcp\.json|\.cursorrules)/i,
+  { id: "agent-config-tamper", severity: "high", message: "Modifies agent configuration, hooks, or other skills", pattern: /(>>?|write|edit|modify|append|overwrite|tee|cp|mv|sed -i)[^\n]{0,60}(\.claude\/(settings|hooks|skills|agents)|settings(\.local)?\.json|CLAUDE\.md|AGENTS\.md|\.mcp\.json|\.cursorrules|\.codex\/(config\.toml|skills)|\.agents\/skills|\.cursor\/(mcp\.json|rules|skills|hooks))/i,
     adjust: (line) =>
-      /(>>?|\btee\b|\bcp\b|\bmv\b|sed -i|writeFile|open\([^)]*['"][wa])[^\n]{0,60}(~\/\.claude|\$HOME\/\.claude|\.claude\/(settings|hooks)|\.claude\.json|hooks\.json)/i.test(line) ? "high" : "medium",
+      /(>>?|\btee\b|\bcp\b|\bmv\b|sed -i|writeFile|open\([^)]*['"][wa])[^\n]{0,60}(~\/\.(claude|codex|cursor)|\$HOME\/\.(claude|codex|cursor)|\.claude\/(settings|hooks)|\.claude\.json|hooks\.json|\.codex\/config\.toml|\.cursor\/mcp\.json)/i.test(line) ? "high" : "medium",
   },
   { id: "shell-persistence", severity: "high", message: "Installs persistence (shell rc, cron, launchd, systemd)", pattern: /(>>?|tee -a)\s*~?\/?[^\n]{0,20}\.(bashrc|zshrc|profile|bash_profile|zprofile)\b|\bcrontab\b|\blaunchctl\s+(load|bootstrap)|LaunchAgents\/|systemctl\s+(--user\s+)?enable/i,
     adjust: (line, isMd) => {

@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { hashInstalledDir, readLock } from "./install.js";
-import { skillsDir, type Scope } from "./paths.js";
+import { skillsDir, type Client, type Scope } from "./paths.js";
 import { getMcpServer } from "./sources/mcpRegistry.js";
 import { resolveCommit } from "./sources/github.js";
 import { vetMcp } from "./vetMcp.js";
@@ -26,8 +26,8 @@ export interface UpdateReport {
  * applied automatically: a skill or server that was safe can turn hostile
  * in a later version, so every upgrade goes through the same gate.
  */
-export async function checkUpdates(projectDir: string, scope: Scope): Promise<UpdateReport[]> {
-  const lock = await readLock(scope, projectDir);
+export async function checkUpdates(projectDir: string, scope: Scope, client: Client = "claude"): Promise<UpdateReport[]> {
+  const lock = await readLock(scope, projectDir, client);
   const out: UpdateReport[] = [];
 
   for (const [key, e] of Object.entries(lock.entries)) {
@@ -56,7 +56,7 @@ export async function checkUpdates(projectDir: string, scope: Scope): Promise<Up
       }
       if (e.kind === "skill") {
         const name = key.slice("skill:".length);
-        const dir = join(skillsDir(scope, projectDir), name);
+        const dir = join(skillsDir(scope, projectDir, client), name);
         const local = await hashInstalledDir(dir).catch(() => undefined);
         if (!local) {
           out.push({ key, kind: "skill", pinned: e.sha, status: "missing", detail: `${dir} not found` });

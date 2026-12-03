@@ -11,14 +11,59 @@ export function userClaudeDir(): string {
   return process.env.CLAUDE_CONFIG_DIR ? resolve(process.env.CLAUDE_CONFIG_DIR) : join(homedir(), ".claude");
 }
 
-export type Scope = "project" | "user";
-
-export function skillsDir(scope: Scope, projectDir: string): string {
-  return scope === "user" ? join(userClaudeDir(), "skills") : join(resolve(projectDir), ".claude", "skills");
+/** ~/.codex, or $CODEX_HOME. */
+export function codexHome(): string {
+  return process.env.CODEX_HOME ? resolve(process.env.CODEX_HOME) : join(homedir(), ".codex");
 }
 
-export function lockfilePath(scope: Scope, projectDir: string): string {
-  return scope === "user"
-    ? join(userClaudeDir(), "skillscout.lock.json")
-    : join(resolve(projectDir), ".claude", "skillscout.lock.json");
+export function cursorHome(): string {
+  return join(homedir(), ".cursor");
+}
+
+export type Scope = "project" | "user";
+
+/** The coding agent an install is for. Plugins exist only for Claude Code. */
+export type Client = "claude" | "codex" | "cursor";
+export const CLIENTS = ["claude", "codex", "cursor"] as const;
+
+/** Map an MCP clientInfo.name (e.g. "claude-code", "codex-mcp-client", "cursor-vscode") to a client. */
+export function clientFromName(name: string | undefined): Client | undefined {
+  if (!name) return undefined;
+  if (/codex/i.test(name)) return "codex";
+  if (/cursor/i.test(name)) return "cursor";
+  if (/claude/i.test(name)) return "claude";
+  return undefined;
+}
+
+/** Where skillscout installs skills for a client. */
+export function skillsDir(scope: Scope, projectDir: string, client: Client = "claude"): string {
+  const root = resolve(projectDir);
+  switch (client) {
+    case "codex": // Codex reads .agents/skills (repo) and ~/.agents/skills (user).
+      return scope === "user" ? join(homedir(), ".agents", "skills") : join(root, ".agents", "skills");
+    case "cursor":
+      return scope === "user" ? join(cursorHome(), "skills") : join(root, ".cursor", "skills");
+    default:
+      return scope === "user" ? join(userClaudeDir(), "skills") : join(root, ".claude", "skills");
+  }
+}
+
+/** Every directory a client loads skills from in a scope (for the context-cost estimate). */
+export function skillReadDirs(scope: Scope, projectDir: string, client: Client = "claude"): string[] {
+  if (client !== "cursor") return [skillsDir(scope, projectDir, client)];
+  // Cursor also reads Claude Code's and Codex's skill folders.
+  const base = scope === "user" ? homedir() : resolve(projectDir);
+  return [skillsDir(scope, projectDir, "cursor"), skillsDir(scope, projectDir, "claude"), join(base, ".codex", "skills")];
+}
+
+export function lockfilePath(scope: Scope, projectDir: string, client: Client = "claude"): string {
+  const root = resolve(projectDir);
+  switch (client) {
+    case "codex":
+      return scope === "user" ? join(codexHome(), "skillscout.lock.json") : join(root, ".codex", "skillscout.lock.json");
+    case "cursor":
+      return scope === "user" ? join(cursorHome(), "skillscout.lock.json") : join(root, ".cursor", "skillscout.lock.json");
+    default:
+      return scope === "user" ? join(userClaudeDir(), "skillscout.lock.json") : join(root, ".claude", "skillscout.lock.json");
+  }
 }

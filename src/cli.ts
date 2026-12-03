@@ -23,7 +23,8 @@ interface AuditResult {
 
 const HELP = `skillscout audit [dir ...] [options]
 
-Scan locally installed skills (default: ./.claude/skills) and report a verdict for each.
+Scan locally installed skills (default: whichever of ./.claude/skills, ./.agents/skills
+and ./.cursor/skills exist) and report a verdict for each.
 Each argument may be a skills directory (containing <name>/SKILL.md) or a single skill directory.
 
 Options:
@@ -54,7 +55,8 @@ export async function runCli(argv: string[]): Promise<number> {
     return 2;
   }
 
-  const roots = dirs.length ? dirs : [".claude/skills"];
+  const defaults = [".claude/skills", ".agents/skills", ".cursor/skills"];
+  const roots = dirs.length ? dirs : (await Promise.all(defaults.map(async (d) => ((await exists(d)) ? d : undefined)))).filter((d): d is string => !!d);
   const results: AuditResult[] = [];
   for (const root of roots) {
     for (const dir of await skillDirs(resolve(root))) results.push(await auditSkill(dir, llm));
@@ -129,11 +131,12 @@ async function auditSkill(dir: string, useLlm: boolean): Promise<AuditResult> {
 }
 
 async function lockStatus(dir: string, files: { path: string; content: Buffer }[]): Promise<AuditResult["lock"]> {
-  // <project>/.claude/skills/<name> -> lockfile at <project>/.claude/skillscout.lock.json
-  const m = dir.match(/^(.*)\/\.claude\/skills\/([^/]+)$/);
+  // <project>/<client dir>/skills/<name> -> that client's project lockfile
+  const m = dir.match(/^(.*)\/\.(claude|agents|cursor)\/skills\/([^/]+)$/);
   if (!m) return undefined;
-  const lock = await readLock("project", m[1]!);
-  const entry = lock.entries[`skill:${m[2]}`];
+  const client = ({ claude: "claude", agents: "codex", cursor: "cursor" } as const)[m[2] as "claude" | "agents" | "cursor"];
+  const lock = await readLock("project", m[1]!, client);
+  const entry = lock.entries[`skill:${m[3]}`];
   if (!entry) return "unmanaged";
   return hashFiles(files) === entry.contentHash ? "matches" : "modified";
 }

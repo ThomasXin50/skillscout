@@ -1,6 +1,6 @@
 ---
 name: skillscout
-description: Find, security-vet and install Claude Code skills, MCP servers and plugins that fit the current project. Use when starting work in a new or unfamiliar repo, when the user asks what skills/MCP servers/plugins/tools would help, before installing any third-party skill, MCP server or plugin, or when asked to remove one.
+description: Find, security-vet and install agent skills, MCP servers and Claude Code plugins that fit the current project. Use when starting work in a new or unfamiliar repo, when the user asks what skills/MCP servers/plugins/tools would help, before installing any third-party skill, MCP server or plugin, or when asked to remove one.
 ---
 
 # skillscout
@@ -27,6 +27,7 @@ Use the `skillscout` MCP tools. Do not install third-party skills, MCP servers o
    - `install_mcp_server` with `name` and `version`
    - `install_plugin` with `ref` and `sha`
    - The default `scope` is `project`. Use `user` only if asked.
+   - Installs go to the agent you are running in (Claude Code, Codex or Cursor). Pass `client` only if the user wants them for a different agent. Plugins exist only for Claude Code.
 
 ## Verdicts
 

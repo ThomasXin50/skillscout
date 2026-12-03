@@ -1,6 +1,6 @@
 # skillscout
 
-An MCP server that helps Claude Code find the right **skills**, **MCP servers** and **plugins** for a project. It **vets them for security** and installs them **pinned**. It also has a CLI that audits the skills already in a repo, for use in CI.
+An MCP server that helps **Claude Code**, **Codex** and **Cursor** find the right **skills**, **MCP servers** and (for Claude Code) **plugins** for a project. It **vets them for security** and installs them **pinned**. It also has a CLI that audits the skills already in a repo, for use in CI.
 
 It doesn't scrape or host anything. It searches existing catalogs and adds the parts they're missing. The catalogs are [skills.sh](https://skills.sh), the [official MCP Registry](https://registry.modelcontextprotocol.io), and GitHub code search, which is optional and also used for plugins. The parts it adds:
 
@@ -19,11 +19,25 @@ It doesn't scrape or host anything. It searches existing catalogs and adds the p
 | `vet_skill` | Fetches a skill at a fixed commit into a quarantine folder and runs every check → allow / review / block |
 | `vet_mcp_server` | Vets a registry entry: package source, install scripts, dependencies, known vulnerabilities and malware, provenance, remote tool descriptions |
 | `vet_plugin` | Vets a Claude Code plugin. Every hook command is listed, bundled MCP servers are checked for version pinning, and all files are scanned |
-| `install_skill` | Installs exactly the vetted content at the vetted commit |
-| `install_mcp_server` | Writes a version-pinned entry (secrets as `${ENV}` placeholders) |
-| `install_plugin` | Copies exactly the vetted plugin files into a local `skillscout` marketplace and installs from there, so the plugin can't change after vetting |
+| `install_skill` | Installs exactly the vetted content at the vetted commit, into the agent's skills folder |
+| `install_mcp_server` | Writes a version-pinned entry to the agent's MCP config. Secrets are referenced by variable name, never stored |
+| `install_plugin` | Claude Code only. Copies exactly the vetted plugin files into a local `skillscout` marketplace and installs from there, so the plugin can't change after vetting |
 | `uninstall` | Removes something skillscout installed. A skill you edited locally is only removed with `force` |
 | `check_updates` | Detects local edits, finds upstream changes, re-vets them; never upgrades automatically |
+
+### Codex and Cursor
+
+The install, uninstall and update tools take a `client` argument: `claude`, `codex` or `cursor`. It defaults to the agent that is connected to skillscout, which the server reads from the MCP handshake, and falls back to `claude`. Each client has its own lockfile, so installing the same skill for two agents doesn't collide.
+
+| | Claude Code | Codex | Cursor |
+|---|---|---|---|
+| Skills (project / user) | `.claude/skills` / `~/.claude/skills` | `.agents/skills` / `~/.agents/skills` | `.cursor/skills` / `~/.cursor/skills` |
+| MCP servers (project / user) | `.mcp.json` / `~/.claude.json` | `.codex/config.toml` / `~/.codex/config.toml` | `.cursor/mcp.json` / `~/.cursor/mcp.json` |
+| Secrets in MCP config | `${VAR}` | `env_vars` / `env_http_headers` (names only) | `${env:VAR}` |
+| Lockfile (project) | `.claude/skillscout.lock.json` | `.codex/skillscout.lock.json` | `.cursor/skillscout.lock.json` |
+| Plugins | ✓ | – | – |
+
+Codex's `config.toml` is edited in place. Other lines and comments are kept. The result is parsed again before it is written, and skillscout refuses to save if anything besides its own entry changed. Codex only loads a project's `.codex/config.toml` when the project is trusted, and it doesn't support SSE remote servers.
 
 ## CLI: audit skills in CI
 
@@ -31,7 +45,7 @@ It doesn't scrape or host anything. It searches existing catalogs and adds the p
 npx skillscout audit [dirs...] [--format text|json|sarif] [--fail-on block|review] [--llm]
 ```
 
-It scans `./.claude/skills` by default; pass directories to scan others (for example `~/.claude/skills`). For each skill it reports whether the skill matches the lockfile, was modified, or isn't managed by skillscout. It exits with code 1 when any skill reaches the `--fail-on` level, which defaults to `block`. Use `--format sarif` to upload results to GitHub code scanning.
+It scans whichever of `./.claude/skills`, `./.agents/skills` and `./.cursor/skills` exist by default; pass directories to scan others (for example `~/.claude/skills`). For each skill it reports whether the skill matches the lockfile, was modified, or isn't managed by skillscout. It exits with code 1 when any skill reaches the `--fail-on` level, which defaults to `block`. Use `--format sarif` to upload results to GitHub code scanning.
 
 ## What gets checked
 
@@ -99,7 +113,34 @@ claude mcp add skillscout --scope user -e ANTHROPIC_API_KEY=sk-ant-... -- npx -y
 
 The server tells Claude when to use it: before installing any third-party skill, MCP server or plugin, and when you ask what would help. The skill is optional here and repeats that guidance. To add it: `cp -r plugin/skills/skillscout ~/.claude/skills/`.
 
-Set the key for the skillscout server only, as above, rather than exporting `ANTHROPIC_API_KEY` in your shell. Claude Code reads that variable too and may bill it instead of your subscription.
+**In Codex.** Add this to `~/.codex/config.toml`. `env_vars` forwards the variables from your environment, so neither value is written to the file:
+
+```toml
+[mcp_servers.skillscout]
+command = "npx"
+args = ["-y", "skillscout@0.1.2"]
+env_vars = ["ANTHROPIC_API_KEY", "GITHUB_TOKEN"]
+```
+
+For the skill, run `cp -r plugin/skills/skillscout ~/.agents/skills/`.
+
+**In Cursor.** Add this to `~/.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "skillscout": {
+      "command": "npx",
+      "args": ["-y", "skillscout@0.1.2"],
+      "env": { "ANTHROPIC_API_KEY": "${env:ANTHROPIC_API_KEY}", "GITHUB_TOKEN": "${env:GITHUB_TOKEN}" }
+    }
+  }
+}
+```
+
+For the skill, run `cp -r plugin/skills/skillscout ~/.cursor/skills/`.
+
+In Claude Code, set the key for the skillscout server only, as above, rather than exporting `ANTHROPIC_API_KEY` in your shell. Claude Code reads that variable too and may bill it instead of your subscription.
 
 Environment:
 
@@ -114,6 +155,7 @@ Environment:
 - `~/.claude.json`: user-scope MCP servers. This goes through `claude mcp add-json` when the CLI is available. Otherwise the file is edited atomically, with a `.skillscout.bak` backup.
 - `~/.claude/skillscout-marketplace/`: pinned copies of installed plugins. They are installed with `claude plugin install <name> --marketplace <that dir>`.
 - `<project>/.claude/skillscout.lock.json` or `~/.claude/skillscout.lock.json`: the pins.
+- For Codex and Cursor, the equivalent files are listed in the table under [Codex and Cursor](#codex-and-cursor).
 
 ## Network safety
 
@@ -129,6 +171,7 @@ Remote MCP probing only lists tools and never calls one. It goes through a guard
 - Only direct npm dependencies are checked, for install scripts and OSV advisories. Python dependencies and container images aren't scanned.
 - Remote MCP servers can change at any time. `check_updates` re-probes them, but between checks you're trusting the operator.
 - Plugin `dependencies` on other plugins aren't followed. A remote MCP server bundled in a plugin is only reported, not vetted.
+- Plugins are Claude Code only. For Codex and Cursor, `recommend` leaves them out.
 - Project-scope plugin installs pin to a copy in *your* home directory. Teammates need to install the plugin themselves.
 
 ## Development

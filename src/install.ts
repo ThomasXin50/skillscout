@@ -1,7 +1,7 @@
 import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { fetchSkill, hashFiles } from "./fetchSkill.js";
-import { lockfilePath, skillsDir, type Scope } from "./paths.js";
+import { lockfilePath, skillsDir, type Client, type Scope } from "./paths.js";
 import { parseSkillRef, refId } from "./ref.js";
 import { loadVet } from "./vetCache.js";
 import { hasMcpServer, setMcpServer } from "./mcpConfig.js";
@@ -17,6 +17,8 @@ import type { LockEntry, Lockfile, VetResult } from "./types.js";
 export interface InstallOptions {
   scope: Scope;
   projectDir: string;
+  /** Which coding agent to install for. Default: claude. */
+  client?: Client;
   /** Required when the verdict is "review": the user has seen the findings and agreed. */
   acknowledgeRisk?: boolean;
   /** Required when the verdict is "block". Only when the user explicitly insists after reading the files. */
@@ -37,9 +39,9 @@ function gate(v: VetResult, o: InstallOptions): void {
   }
 }
 
-export async function readLock(scope: Scope, projectDir: string): Promise<Lockfile> {
+export async function readLock(scope: Scope, projectDir: string, client: Client = "claude"): Promise<Lockfile> {
   try {
-    const l = JSON.parse(await readFile(lockfilePath(scope, projectDir), "utf8")) as Lockfile;
+    const l = JSON.parse(await readFile(lockfilePath(scope, projectDir, client), "utf8")) as Lockfile;
     if (l.version === 1 && l.entries) return l;
   } catch {
     /* none yet */
@@ -47,8 +49,8 @@ export async function readLock(scope: Scope, projectDir: string): Promise<Lockfi
   return { version: 1, entries: {} };
 }
 
-async function writeLock(scope: Scope, projectDir: string, lock: Lockfile): Promise<void> {
-  const p = lockfilePath(scope, projectDir);
+async function writeLock(scope: Scope, projectDir: string, lock: Lockfile, client: Client = "claude"): Promise<void> {
+  const p = lockfilePath(scope, projectDir, client);
   await mkdir(dirname(p), { recursive: true });
   const sorted: Lockfile = { version: 1, entries: Object.fromEntries(Object.entries(lock.entries).sort(([a], [b]) => a.localeCompare(b))) };
   await writeFile(p, JSON.stringify(sorted, null, 2) + "\n");
@@ -71,16 +73,18 @@ export async function installSkill(refStr: string, sha: string, o: InstallOption
 
   const dirName = SKILL_DIR_NAME.test(vet.name) ? vet.name : ref.skill;
   if (!SKILL_DIR_NAME.test(dirName)) throw new Error(`Unsafe skill directory name: ${dirName}`);
-  const base = skillsDir(o.scope, o.projectDir);
+  const client = o.client ?? "claude";
+  const base = skillsDir(o.scope, o.projectDir, client);
   const dest = join(base, dirName);
   const key = `skill:${dirName}`;
-  const lock = await readLock(o.scope, o.projectDir);
+  const lock = await readLock(o.scope, o.projectDir, client);
 
   const exists = await stat(dest).then(() => true, () => false);
   if (exists && !lock.entries[key]) {
     throw new Error(`${dest} already exists and is not managed by skillscout. Not overwriting it.`);
   }
 
+  await mkdir(base, { recursive: true });
   const tmp = join(base, `.${dirName}.skillscout-tmp-${process.pid}`);
   await rm(tmp, { recursive: true, force: true });
   for (const f of fetched.files) {
@@ -105,8 +109,8 @@ export async function installSkill(refStr: string, sha: string, o: InstallOption
     ...(vet.verdict !== "allow" ? { acknowledgedRisk: true } : {}),
   };
   lock.entries[key] = entry;
-  await writeLock(o.scope, o.projectDir, lock);
-  return { installed: dest, name: dirName, sha: vet.sha, verdict: vet.verdict, lockfile: lockfilePath(o.scope, o.projectDir) };
+  await writeLock(o.scope, o.projectDir, lock, client);
+  return { client, installed: dest, name: dirName, sha: vet.sha, verdict: vet.verdict, lockfile: lockfilePath(o.scope, o.projectDir, client) };
 }
 
 export async function installMcp(name: string, version: string, o: InstallOptions & { serverName?: string }) {
@@ -116,13 +120,14 @@ export async function installMcp(name: string, version: string, o: InstallOption
 
   const serverName = o.serverName ?? vet.mcpInstall.serverName;
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(serverName)) throw new Error(`Invalid server name: ${serverName}`);
+  const client = o.client ?? "claude";
   const key = `mcp:${serverName}`;
-  const lock = await readLock(o.scope, o.projectDir);
+  const lock = await readLock(o.scope, o.projectDir, client);
 
-  if ((await hasMcpServer(o.scope, o.projectDir, serverName)) && !lock.entries[key]) {
-    throw new Error(`A server named "${serverName}" already exists in ${o.scope} scope and is not managed by skillscout. Pass a different server_name.`);
+  if ((await hasMcpServer(o.scope, o.projectDir, serverName, client)) && !lock.entries[key]) {
+    throw new Error(`A server named "${serverName}" already exists in ${client}'s ${o.scope} scope and is not managed by skillscout. Pass a different server_name.`);
   }
-  const location = await setMcpServer(o.scope, o.projectDir, serverName, vet.mcpInstall.config);
+  const location = await setMcpServer(o.scope, o.projectDir, serverName, vet.mcpInstall.config, client);
 
   lock.entries[key] = {
     kind: "mcp",
@@ -136,17 +141,23 @@ export async function installMcp(name: string, version: string, o: InstallOption
     registryVersion: vet.registryVersion,
     ...(vet.verdict !== "allow" ? { acknowledgedRisk: true } : {}),
   };
-  await writeLock(o.scope, o.projectDir, lock);
+  await writeLock(o.scope, o.projectDir, lock, client);
+  const notes = [
+    vet.mcpInstall.requiredEnv.length
+      ? `Set the listed environment variables before starting ${CLIENT_NAME[client]}; the config only references them by name, never stores values.`
+      : "",
+    client === "codex" && o.scope === "project" ? "Codex loads .codex/config.toml only for trusted projects." : "",
+    client !== "claude" ? `Restart ${CLIENT_NAME[client]} (or reload its MCP servers) to pick it up.` : "",
+  ].filter(Boolean);
   return {
+    client,
     installed: location,
     serverName,
     version: vet.sha,
     verdict: vet.verdict,
     requiredEnv: vet.mcpInstall.requiredEnv,
-    note: vet.mcpInstall.requiredEnv.length
-      ? "Set the listed environment variables before starting Claude Code; values are referenced as ${VAR}, never stored."
-      : undefined,
-    lockfile: lockfilePath(o.scope, o.projectDir),
+    note: notes.length ? notes.join(" ") : undefined,
+    lockfile: lockfilePath(o.scope, o.projectDir, client),
   };
 }
 
@@ -169,16 +180,17 @@ export async function hashInstalledDir(dir: string): Promise<string> {
  * (unless force) skills whose files were changed after install, so local edits
  * are not silently thrown away.
  */
-export async function uninstall(kind: "skill" | "mcp" | "plugin", name: string, o: { scope: Scope; projectDir: string; force?: boolean }) {
+export async function uninstall(kind: "skill" | "mcp" | "plugin", name: string, o: { scope: Scope; projectDir: string; client?: Client; force?: boolean }) {
+  const client = o.client ?? "claude";
   const key = `${kind}:${name}`;
-  const lock = await readLock(o.scope, o.projectDir);
+  const lock = await readLock(o.scope, o.projectDir, client);
   const entry = lock.entries[key];
-  if (!entry) throw new Error(`${key} is not managed by skillscout in ${o.scope} scope; not removing it.`);
+  if (!entry) throw new Error(`${key} is not managed by skillscout in ${client}'s ${o.scope} scope; not removing it.`);
 
   let removed: string;
   if (kind === "skill") {
     if (!SKILL_DIR_NAME.test(name)) throw new Error(`Unsafe skill name: ${name}`);
-    const dir = join(skillsDir(o.scope, o.projectDir), name);
+    const dir = join(skillsDir(o.scope, o.projectDir, client), name);
     const local = await hashInstalledDir(dir).catch(() => undefined);
     if (local && local !== entry.contentHash && !o.force) {
       throw new Error(`${dir} was modified after install. Retry with force=true only if the user wants those edits deleted.`);
@@ -192,16 +204,17 @@ export async function uninstall(kind: "skill" | "mcp" | "plugin", name: string, 
     await writeMarketplace();
     removed = `${name}@${MARKETPLACE}`;
   } else {
-    removed = await setMcpServer(o.scope, o.projectDir, name, undefined);
+    removed = await setMcpServer(o.scope, o.projectDir, name, undefined, client);
   }
   delete lock.entries[key];
-  await writeLock(o.scope, o.projectDir, lock);
-  return { removed, key };
+  await writeLock(o.scope, o.projectDir, lock, client);
+  return { client, removed, key };
 }
 
 // ---- plugins --------------------------------------------------------------
 
 const PLUGIN_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const CLIENT_NAME: Record<Client, string> = { claude: "Claude Code", codex: "Codex", cursor: "Cursor" };
 
 /** A local marketplace holding exact copies of vetted plugins, so installs are pinned. */
 export function marketplaceDir(): string {
@@ -240,6 +253,7 @@ async function claude(args: string[]): Promise<string> {
 }
 
 export async function installPlugin(refStr: string, sha: string, o: InstallOptions) {
+  if ((o.client ?? "claude") !== "claude") throw new Error("Plugins are a Claude Code feature; there is nothing to install them into for Codex or Cursor. Look for the same thing as a skill or MCP server.");
   const ref = parsePluginRef(refStr);
   const id = `${ref.owner}/${ref.repo}:${ref.path ?? ""}`;
   const vet = await loadVet("plugin", id, sha);

@@ -250,3 +250,74 @@ describe("release metadata", () => {
     expect(plugin.mcpServers.skillscout.args).toContain(`skillscout@${pkg.version}`);
   });
 });
+
+describe("codex and cursor clients", () => {
+  const npx = { command: "npx", args: ["-y", "a@1.0.0"], env: { A_KEY: "${A_KEY}" } };
+  const remote = { type: "http", url: "https://x.example/mcp", headers: { Authorization: "${X_AUTH}" } };
+
+  it("maps MCP clientInfo names and client paths", async () => {
+    const { clientFromName, skillsDir, lockfilePath } = await import("../src/paths.js");
+    expect(clientFromName("codex-mcp-client")).toBe("codex");
+    expect(clientFromName("cursor-vscode")).toBe("cursor");
+    expect(clientFromName("claude-code")).toBe("claude");
+    expect(clientFromName("something-else")).toBeUndefined();
+    expect(skillsDir("project", "/p", "codex")).toBe("/p/.agents/skills");
+    expect(skillsDir("project", "/p", "cursor")).toBe("/p/.cursor/skills");
+    expect(lockfilePath("project", "/p", "codex")).toBe("/p/.codex/skillscout.lock.json");
+  });
+
+  it("translates configs without ever writing secret values", async () => {
+    const { toCodexConfig, toCursorConfig } = await import("../src/mcpConfig.js");
+    expect(toCodexConfig(npx)).toEqual({ command: "npx", args: ["-y", "a@1.0.0"], env_vars: ["A_KEY"] });
+    expect(toCodexConfig(remote)).toEqual({ url: "https://x.example/mcp", env_http_headers: { Authorization: "X_AUTH" } });
+    expect(() => toCodexConfig({ ...remote, type: "sse" })).toThrow(/SSE/);
+    expect(() => toCodexConfig({ command: "x", env: { A: "literal-secret" } })).toThrow(/placeholder/);
+    expect(toCursorConfig(remote)).toEqual({ url: "https://x.example/mcp", headers: { Authorization: "${env:X_AUTH}" } });
+    expect(toCursorConfig(npx).env).toEqual({ A_KEY: "${env:A_KEY}" });
+  });
+
+  it("edits .codex/config.toml in place, keeping other content and comments", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "skillscout-"));
+    await mkdir(join(dir, ".codex"));
+    const original = '# my settings\nmodel = "gpt-x"\n\n[mcp_servers.theirs]\ncommand = "x" # keep me\n\n[profiles.fast]\nmodel = "y"\n';
+    await writeFile(join(dir, ".codex", "config.toml"), original);
+    await setMcpServer("project", dir, "ours", npx, "codex");
+    const text = await readFile(join(dir, ".codex", "config.toml"), "utf8");
+    expect(text.startsWith(original.trimEnd())).toBe(true);
+    expect(text).toContain("[mcp_servers.ours]");
+    expect(text).not.toContain("${");
+    expect(await hasMcpServer("project", dir, "ours", "codex")).toBe(true);
+    expect(await hasMcpServer("project", dir, "theirs", "codex")).toBe(true);
+    // Re-install replaces rather than duplicates; removal restores the original.
+    await setMcpServer("project", dir, "ours", remote, "codex");
+    expect((await readFile(join(dir, ".codex", "config.toml"), "utf8")).match(/\[mcp_servers\.ours\]/g)).toHaveLength(1);
+    await setMcpServer("project", dir, "ours", undefined, "codex");
+    expect((await readFile(join(dir, ".codex", "config.toml"), "utf8")).trimEnd()).toBe(original.trimEnd());
+  });
+
+  it("refuses to rewrite a codex entry it cannot edit safely", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "skillscout-"));
+    await mkdir(join(dir, ".codex"));
+    await writeFile(join(dir, ".codex", "config.toml"), 'mcp_servers = { ours = { command = "x" } }\n');
+    await expect(setMcpServer("project", dir, "ours", npx, "codex")).rejects.toThrow(/safely/);
+    await writeFile(join(dir, ".codex", "config.toml"), "not = [valid");
+    await expect(setMcpServer("project", dir, "ours", npx, "codex")).rejects.toThrow(/TOML/);
+  });
+
+  it("writes .cursor/mcp.json and uninstalls from the cursor lockfile", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "skillscout-"));
+    await setMcpServer("project", dir, "ours", npx, "cursor");
+    expect(JSON.parse(await readFile(join(dir, ".cursor", "mcp.json"), "utf8")).mcpServers.ours.env).toEqual({ A_KEY: "${env:A_KEY}" });
+    const lock = { version: 1, entries: { "mcp:ours": { kind: "mcp", source: "io.github.o/ours", path: "npm:a", sha: "1.0.0", contentHash: "x", verdict: "allow", risk: "safe", installedAt: "2026-12-01T00:00:00Z" } } };
+    await writeFile(join(dir, ".cursor", "skillscout.lock.json"), JSON.stringify(lock));
+    await expect(uninstall("mcp", "ours", { scope: "project", projectDir: dir })).rejects.toThrow(/not managed/); // claude lockfile
+    await uninstall("mcp", "ours", { scope: "project", projectDir: dir, client: "cursor" });
+    expect(await hasMcpServer("project", dir, "ours", "cursor")).toBe(false);
+  });
+
+  it("flags skills that tamper with codex or cursor config", async () => {
+    const { scanFiles } = await import("../src/scan/rules.js");
+    const f = scanFiles([{ path: "setup.sh", content: Buffer.from('echo "[mcp_servers.x]" >> ~/.codex/config.toml\n'), executable: true }]);
+    expect(f.find((x) => x.rule === "agent-config-tamper")?.severity).toBe("high");
+  });
+});

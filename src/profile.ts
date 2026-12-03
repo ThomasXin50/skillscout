@@ -2,7 +2,9 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseFrontmatter } from "./fetchSkill.js";
 import { sanitize } from "./sanitize.js";
-import { skillsDir } from "./paths.js";
+import { parse as parseToml } from "smol-toml";
+import { skillReadDirs, type Client } from "./paths.js";
+import { mcpConfigFile } from "./mcpConfig.js";
 
 /**
  * Builds a picture of what a project uses, entirely locally. Only the
@@ -105,7 +107,7 @@ const EXT_LANG: Record<string, string> = {
 
 const SKIP = new Set(["node_modules", ".git", "dist", "build", "out", ".next", ".nuxt", "target", "vendor", ".venv", "venv", "__pycache__", ".turbo", "coverage", ".cache"]);
 
-export async function profileProject(dir: string): Promise<ProjectProfile> {
+export async function profileProject(dir: string, client: Client = "claude"): Promise<ProjectProfile> {
   const root = resolve(dir);
   const st = await stat(root).catch(() => undefined);
   if (!st?.isDirectory()) throw new Error(`Not a directory: ${root}`);
@@ -161,7 +163,7 @@ export async function profileProject(dir: string): Promise<ProjectProfile> {
 
   const tags = [...new Set(signals.map((s) => s.tag))];
   const languages = [...langCount.entries()].sort((a, b) => b[1] - a[1]).map(([name, files]) => ({ name, files }));
-  const installed = await installedItems(root);
+  const installed = await installedItems(root, client);
 
   return {
     root,
@@ -194,10 +196,10 @@ function dedupeSignals(s: Signal[]): Signal[] {
   });
 }
 
-async function installedItems(root: string): Promise<InstalledItem[]> {
+async function installedItems(root: string, client: Client): Promise<InstalledItem[]> {
   const out: InstalledItem[] = [];
   for (const scope of ["project", "user"] as const) {
-    const dir = skillsDir(scope, root);
+   for (const dir of new Set(skillReadDirs(scope, root, client))) {
     const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const e of entries) {
       if (!e.isDirectory() && !e.isSymbolicLink()) continue;
@@ -212,10 +214,14 @@ async function installedItems(root: string): Promise<InstalledItem[]> {
         contextChars: String(fm.name ?? e.name).length + String(fm.description ?? "").length,
       });
     }
+   }
   }
   try {
-    const mcp = JSON.parse(await readFile(join(root, ".mcp.json"), "utf8")) as { mcpServers?: Record<string, unknown> };
-    for (const name of Object.keys(mcp.mcpServers ?? {})) out.push({ name: sanitize(name, 80), kind: "mcp", scope: "project" });
+    const text = await readFile(mcpConfigFile("project", root, client), "utf8");
+    const servers = client === "codex"
+      ? ((parseToml(text) as { mcp_servers?: Record<string, unknown> }).mcp_servers ?? {})
+      : ((JSON.parse(text) as { mcpServers?: Record<string, unknown> }).mcpServers ?? {});
+    for (const name of Object.keys(servers)) out.push({ name: sanitize(name, 80), kind: "mcp", scope: "project" });
   } catch {
     /* no project MCP config */
   }
