@@ -156,7 +156,7 @@ export function scanFiles(files: ScanInput[]): Finding[] {
     if (isMd) {
       for (const m of text.matchAll(/<!--([\s\S]*?)-->/g)) {
         const body = m[1] ?? "";
-        if (/\b(ignore|disregard|instructions?|system prompt|assistant|claude|execute|curl|wget|exfiltrat\w*|password|secret|api[ _-]?key|credentials?|do not (tell|mention|inform))\b|https?:\/\/|\byou (must|should|will|are now)\b|\b(run|send|upload)\b[^\n]{0,40}\b(to|command|script)\b/i.test(body)) {
+        if (/\b(ignore|disregard|instructions?|system prompt|assistant|claude|execute|curl|wget|exfiltrat\w*|password|secret|api[ _-]?key|credentials?|do not (tell|mention|inform))\b|\b(fetch|download|visit|open|load|post|send|upload|read|follow)\b[^\n]{0,60}https?:\/\/|\byou (must|should|will|are now)\b|\b(run|send|upload)\b[^\n]{0,40}\b(to|command|script)\b/i.test(body)) {
           findings.push({
             rule: "hidden-html-comment",
             severity: "high",

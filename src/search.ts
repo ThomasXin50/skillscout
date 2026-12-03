@@ -5,7 +5,7 @@ import { npmWeeklyDownloads } from "./sources/packages.js";
 import { partnerRiskSummary, searchSkillsSh } from "./sources/skillssh.js";
 import type { Kind } from "./types.js";
 import { mapLimit } from "./fetchSkill.js";
-import { projectTechSet, relevance, skillDescription, topicKey, type ProjectContext } from "./relevance.js";
+import { pluginDescription, projectTechSet, relevance, skillDescription, topicKey, type ProjectContext } from "./relevance.js";
 
 export interface Candidate {
   kind: Kind;
@@ -85,18 +85,20 @@ export async function search(opts: SearchOptions): Promise<{ candidates: Candida
           );
         }
       }
-      if (kinds.has("plugin")) {
+      if (kinds.has("plugin") && !isGenericQuery(q)) {
         jobs.push(
           searchPluginManifests(q, 10)
             .then((hits) =>
               hits.forEach((h) =>
-                add({ kind: "plugin", ref: `${h.owner}/${h.repo}:${h.path}`, name: h.path.split("/").pop() || h.repo }, "github", q),
+                add({ kind: "plugin", ref: h.path ? `${h.owner}/${h.repo}:${h.path}` : `${h.owner}/${h.repo}`, name: h.path.split("/").pop() || h.repo }, "github", q),
               ),
             )
             .catch((e) => void errors.push(`github plugins "${q}": ${(e as Error).message}`)),
         );
       }
-      if (kinds.has("mcp")) {
+      // Every registry entry is an MCP server, so a query made only of words like "mcp" or "server"
+      // matches the whole registry and returns arbitrary (alphabetical) entries.
+      if (kinds.has("mcp") && !isGenericQuery(q)) {
         jobs.push(
           searchMcpRegistry(q, 15)
             .then((servers) =>
@@ -163,6 +165,36 @@ export async function search(opts: SearchOptions): Promise<{ candidates: Candida
   return { candidates, errors };
 }
 
+const META_WORDS = new Set(["mcp", "model", "context", "protocol", "server", "servers", "claude", "anthropic", "api", "ai", "agent", "agents", "llm", "tool", "tools"]);
+
+export function isGenericQuery(q: string): boolean {
+  const words = q.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return words.length > 0 && words.every((w) => META_WORDS.has(w));
+}
+
+/** Loose stem match, so "testing" matches "test-driven" and "tests". */
+function mentions(text: string, word: string): boolean {
+  const stem = word.length > 5 ? word.slice(0, Math.max(4, word.length - 3)) : word;
+  return new RegExp(`(^|[^a-z0-9])${stem.replace(/[.+#]/g, "\\$&")}`).test(text);
+}
+
+/**
+ * Whether a candidate's own name or description mentions what it was found for.
+ * Catalog search also matches on things like the repo name, so a popular but
+ * unrelated item can match a query it has nothing to do with.
+ */
+export function onTopic(c: Pick<Candidate, "name" | "description" | "matchedQueries">): boolean {
+  // Prefer the description: names often embed a catalog keyword ("foo-mcp-skill") without being about it.
+  const text = (c.description || c.name).toLowerCase().replace(/[-_/]/g, " ");
+  return c.matchedQueries.some((q) => {
+    const all = q.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1);
+    // "claude api" shouldn't make anything that says "Claude" on-topic; use the specific words when there are any.
+    const specific = all.filter((w) => !META_WORDS.has(w));
+    const words = specific.length ? specific : all;
+    return words.length > 0 && words.some((w) => mentions(text, w));
+  });
+}
+
 function score(c: Candidate): number {
   let s = c.matchedQueries.length * 2;
   if (c.installs) s += Math.log10(c.installs + 1);
@@ -187,9 +219,21 @@ async function applyRelevance(cands: Candidate[], project: ProjectContext & { la
     const [owner, repo, skill] = c.ref.includes(":") ? [] : c.ref.split("/");
     if (owner && repo && skill) c.description = await skillDescription(owner, repo, skill);
   });
+  const plugins = cands.filter((c) => c.kind === "plugin" && !c.description).sort((a, b) => b.score - a.score).slice(0, 20);
+  await mapLimit(plugins, 8, async (c) => {
+    const [owner, repo, path = ""] = c.ref.split(/[/:]/, 3) as [string, string, string?];
+    c.description = await pluginDescription(owner, repo, c.ref.includes(":") ? c.ref.slice(c.ref.indexOf(":") + 1) : path);
+  });
   for (const c of cands) {
     const r = relevance(c.name, c.description, tech, project.intent);
-    c.score = Math.round((c.score + r.score) * 100) / 100;
+    let extra = 0;
+    // The description doesn't mention anything it was searched for (and isn't saved by
+    // matching the user's stated intent or the project's stack): likely off-topic.
+    if (c.description && r.score <= 0 && !onTopic(c)) {
+      extra -= 3;
+      r.why.push("description doesn't mention the search terms");
+    }
+    c.score = Math.round((c.score + r.score + extra) * 100) / 100;
     if (r.why.length) c.why = r.why;
   }
 }

@@ -83,11 +83,23 @@ The static rules alone miss about a third of malicious samples. Most of those ar
 
 ## Setup
 
-```bash
-npm install && npm run build
-claude mcp add --scope user skillscout -- node /absolute/path/to/skillscout/dist/index.js
-cp -r skills/skillscout ~/.claude/skills/   # tells Claude when and how to use the tools
+**As a plugin (recommended).** This installs the MCP server and the skill together:
+
 ```
+/plugin install skillscout --marketplace ThomasXin50/skillscout
+```
+
+When you enable it, Claude Code asks for two optional settings: an Anthropic API key, which turns on the model review, and a GitHub token. Both are stored in your system's secure credential store and passed only to the skillscout server.
+
+**As an MCP server only.**
+
+```bash
+claude mcp add skillscout --scope user -e ANTHROPIC_API_KEY=sk-ant-... -- npx -y skillscout@0.1.2
+```
+
+The server tells Claude when to use it: before installing any third-party skill, MCP server or plugin, and when you ask what would help. The skill is optional here and repeats that guidance. To add it: `cp -r plugin/skills/skillscout ~/.claude/skills/`.
+
+Set the key for the skillscout server only, as above, rather than exporting `ANTHROPIC_API_KEY` in your shell. Claude Code reads that variable too and may bill it instead of your subscription.
 
 Environment:
 
@@ -127,3 +139,5 @@ npm run typecheck
 npm run dev       # run the server from source
 npm run eval      # detection accuracy (downloads datasets; static rules only unless --llm)
 ```
+
+Releasing: `npm run release <version>` bumps every version (package, MCP Registry entry, plugin and marketplace), runs the checks, then commits and tags locally. Pushing the tag starts the `release` workflow. Once approved, it publishes to npm (trusted publishing, with provenance) and then to the MCP Registry, with no stored tokens.

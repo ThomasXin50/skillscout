@@ -1,0 +1,66 @@
+{
+  "name": "skillscout",
+  "version": "0.1.2",
+  "description": "Find, security-vet and pin-install Claude Code skills, MCP servers and plugins for a project. Bundles the skillscout MCP server and the skill that tells Claude when to use it.",
+  "author": {
+    "name": "ThomasXin50",
+    "url": "https://github.com/ThomasXin50"
+  },
+  "homepage": "https://github.com/ThomasXin50/skillscout",
+  "repository": "https://github.com/ThomasXin50/skillscout",
+  "license": "MIT",
+  "keywords": [
+    "security",
+    "skills",
+    "mcp",
+    "plugins",
+    "supply-chain"
+  ],
+  "userConfig": {
+    "anthropic_api_key": {
+      "type": "string",
+      "title": "Anthropic API key (optional)",
+      "description": "Turns on the separate model review of third-party code. Used only by the skillscout server, for its own calls to the Anthropic API. Leave empty to skip the review.",
+      "sensitive": true,
+      "required": false,
+      "default": ""
+    },
+    "github_token": {
+      "type": "string",
+      "title": "GitHub token (optional)",
+      "description": "Higher GitHub rate limits; needed for plugin search. Leave empty to use `gh auth token` if gh is logged in.",
+      "sensitive": true,
+      "required": false,
+      "default": ""
+    }
+  },
+  "mcpServers": {
+    "skillscout": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "skillscout@0.1.2"
+      ],
+      "env": {
+        "ANTHROPIC_API_KEY": "${user_config.anthropic_api_key}",
+        "GITHUB_TOKEN": "${user_config.github_token}"
+      }
+    }
+  },
+  "network": {
+    "hosts": [
+      "api.anthropic.com",
+      "api.github.com",
+      "github.com",
+      "raw.githubusercontent.com",
+      "registry.npmjs.org",
+      "api.npmjs.org",
+      "pypi.org",
+      "files.pythonhosted.org",
+      "api.osv.dev",
+      "skills.sh",
+      "www.skills.sh",
+      "registry.modelcontextprotocol.io"
+    ]
+  }
+}

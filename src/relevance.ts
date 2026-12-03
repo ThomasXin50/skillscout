@@ -135,3 +135,19 @@ async function tryDescription(owner: string, repo: string, sha: string, path: st
     return undefined;
   }
 }
+
+const pluginShaCache = new Map<string, Promise<string>>();
+
+/** A plugin candidate's manifest description (sanitized), read from the default branch. */
+export async function pluginDescription(owner: string, repo: string, path: string): Promise<string | undefined> {
+  const key = `${owner}/${repo}`;
+  try {
+    if (!pluginShaCache.has(key)) pluginShaCache.set(key, shaCache.get(key) ?? resolveCommit(owner, repo));
+    const sha = await pluginShaCache.get(key)!;
+    const file = `${path ? path.replace(/\/+$/, "") + "/" : ""}.claude-plugin/plugin.json`;
+    const manifest = JSON.parse((await getRawFile(owner, repo, sha, file, 100_000)).toString("utf8")) as { description?: unknown };
+    return typeof manifest.description === "string" ? sanitize(manifest.description, 400) : "";
+  } catch {
+    return undefined;
+  }
+}

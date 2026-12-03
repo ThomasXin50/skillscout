@@ -1,0 +1,16 @@
+{
+  "name": "skillscout-marketplace",
+  "description": "skillscout: find, security-vet and pin-install Claude Code skills, MCP servers and plugins.",
+  "owner": {
+    "name": "ThomasXin50",
+    "url": "https://github.com/ThomasXin50"
+  },
+  "plugins": [
+    {
+      "name": "skillscout",
+      "source": "./plugin",
+      "description": "Find, security-vet and pin-install Claude Code skills, MCP servers and plugins for a project.",
+      "version": "0.1.2"
+    }
+  ]
+}
