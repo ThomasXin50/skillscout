@@ -6,6 +6,7 @@ import { repoProvenance } from "./sources/github.js";
 import { getMcpServer, type McpPackage, type McpRemote, type McpServerEntry } from "./sources/mcpRegistry.js";
 import { npmTarballFiles, npmVersion, npmWeeklyDownloads, pypiFiles, pypiVersion, resolveNpmDeps } from "./sources/packages.js";
 import { osvFindings } from "./sources/osv.js";
+import { planFindings } from "./planSafety.js";
 import { probeRemote } from "./sources/remoteProbe.js";
 import { decide } from "./verdict.js";
 import { saveVet } from "./vetCache.js";
@@ -51,10 +52,6 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
       const { info, publishedAt } = await npmVersion(pkg.identifier, pkg.version);
       pin = info.version;
       contentHash = info.dist.integrity ?? "";
-      const scripts = Object.entries(info.scripts ?? {}).filter(([k]) => INSTALL_SCRIPTS.includes(k));
-      for (const [k, v] of scripts) {
-        findings.push({ rule: "install-script", severity: "high", file: "package.json", message: `Runs an npm "${k}" script on install`, excerpt: sanitize(v, 120) });
-      }
       if (info.deprecated) findings.push({ rule: "deprecated", severity: "medium", file: "package.json", message: `Package version is deprecated: ${sanitize(info.deprecated, 120)}` });
       if (publishedAt && Date.now() - Date.parse(publishedAt) < 7 * 86_400_000) notes.push(`Version ${info.version} was published less than 7 days ago.`);
       const dl = await npmWeeklyDownloads(pkg.identifier);
@@ -63,26 +60,41 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
       if (entry.repository?.url && repoUrl && normalizeRepo(repoUrl) !== normalizeRepo(entry.repository.url)) {
         findings.push({ rule: "repo-mismatch", severity: "medium", file: "package.json", message: "npm package repository differs from the registry entry's repository" });
       }
-      // Direct dependencies: resolve, flag install scripts, and check package + deps against OSV.
-      const deps = await resolveNpmDeps(info.dependencies ?? {});
+      // Direct dependencies, optional ones included: resolve, flag install scripts, and check package + deps against OSV.
+      const wanted = { ...info.dependencies, ...info.optionalDependencies };
+      const deps = await resolveNpmDeps(wanted);
       for (const d of deps.filter((d) => d.hasInstallScript)) {
         findings.push({ rule: "dependency-install-script", severity: "medium", file: "package.json", message: `Dependency ${d.name}@${d.version} runs install scripts` });
       }
-      const unresolved = deps.filter((d) => !d.version).length;
+      for (const d of deps.filter((d) => d.nonRegistry)) {
+        // Filed under the dependency, not package.json: a model review that read package.json has not read what this points to.
+        findings.push({ rule: "dependency-not-from-registry", severity: "high", file: `dependency ${sanitize(d.name, 80)}`, message: "Dependency comes from a git repository, URL or path instead of the npm registry, so it was not checked", excerpt: sanitize(`${d.name}: ${d.range}`, 120) });
+      }
+      const unresolved = deps.filter((d) => !d.version && !d.nonRegistry).length;
+      const dropped = Object.keys(wanted).length - deps.length;
+      if (dropped > 0) {
+        notes.push(`Only the first ${deps.length} of ${deps.length + dropped} direct dependencies were checked.`);
+        reviewReasons.push(`${dropped} direct dependencies past the first ${deps.length} were not checked.`);
+      }
       if (deps.length) notes.push(`${deps.length} direct dependencies checked for install scripts and known vulnerabilities${unresolved ? ` (${unresolved} could not be resolved)` : ""}; transitive dependencies are not checked.`);
       const osv = await osvFindings([
         { ecosystem: "npm", name: info.name, version: info.version, via: "package.json" },
         ...deps.filter((d) => d.version).map((d) => ({ ecosystem: "npm" as const, name: d.name, version: d.version!, via: `dependency ${d.name}` })),
       ]);
       findings.push(...osv.findings);
-      if (osv.error) notes.push(osv.error);
+      if (osv.error) reviewReasons.push(osv.error);
 
       const tar = await npmTarballFiles(info.dist.tarball);
       files = tar.files.filter((f) => !isBundledDep(f.path));
       skipped = tar.skipped;
       findings.push(...notScannedFindings(skipped, tar.files.filter((f) => isBundledDep(f.path)).map((f) => f.path)));
+      // npm runs the scripts of the package.json inside the tarball, which need not match the registry's copy: report both.
+      const scripts = { ...info.scripts, ...tarballScripts(files) };
+      for (const [k, v] of Object.entries(scripts).filter(([k]) => INSTALL_SCRIPTS.includes(k))) {
+        findings.push({ rule: "install-script", severity: "high", file: "package.json", message: `Runs an npm "${k}" script on install`, excerpt: sanitize(v, 120) });
+      }
       const scanned = scanFiles(files)
-        .filter((f) => !(f.rule === "package-install-script" && f.file === "package.json")) // reported above, precisely
+        .filter((f) => !(f.rule === "package-install-script" && f.file === "package.json")) // reported just above, precisely
         .map(adjustForPackage);
       findings.push(...scanned);
       plan = npmPlan(entry, pkg, info.version);
@@ -94,7 +106,7 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
       if (info.publishedAt && Date.now() - Date.parse(info.publishedAt) < 7 * 86_400_000) notes.push(`Version ${info.version} was published less than 7 days ago.`);
       const osv = await osvFindings([{ ecosystem: "PyPI", name: pkg.identifier, version: info.version, via: "pypi" }]);
       findings.push(...osv.findings);
-      if (osv.error) notes.push(osv.error);
+      if (osv.error) reviewReasons.push(osv.error);
       if (info.dist) {
         try {
           const unpacked = await pypiFiles(info.dist);
@@ -128,6 +140,11 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
   } else {
     throw new Error(`Registry entry ${name} has neither packages nor remotes`);
   }
+
+  // Registry-supplied strings must reach the client config as inert text only; otherwise there is no plan to install.
+  const planIssues = plan ? planFindings(plan) : [];
+  findings.push(...planIssues);
+  if (planIssues.some((f) => f.rule === "config-injection")) plan = undefined;
 
   const provenance: Provenance = await repoProvenanceFor(entry);
   provenance.notes.push(...notes);
@@ -284,6 +301,15 @@ export function adjustForPackage(f: Finding): Finding {
     return { ...f, severity: "medium", message: `${f.message} (common for API servers; check the destination)` };
   }
   return f;
+}
+
+function tarballScripts(files: { path: string; content: Buffer }[]): Record<string, string> {
+  try {
+    const scripts: unknown = JSON.parse(files.find((f) => f.path === "package.json")?.content.toString("utf8") ?? "{}").scripts;
+    return scripts && typeof scripts === "object" ? (scripts as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
 }
 
 function pickPackage(pkgs: McpPackage[]): McpPackage | undefined {

@@ -15,6 +15,7 @@ export interface NpmVersionInfo {
   deprecated?: string;
   bin?: Record<string, string> | string;
   dependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
   dist: { tarball: string; integrity?: string; unpackedSize?: number; attestations?: unknown };
   _npmUser?: { name: string };
   maintainers?: { name: string }[];
@@ -72,10 +73,13 @@ export function readTar(
     let name = str(0, 100);
     const prefix = str(345, 155);
     if (prefix) name = `${prefix}/${name}`;
-    const size = parseInt(str(124, 12).trim() || "0", 8);
+    // Size is octal text, or (GNU) a big-endian number flagged by the top bit of the first byte.
+    const octal = str(124, 12).trim();
+    const size = h[124]! & 0x80 ? Number(BigInt("0x" + h.subarray(125, 136).toString("hex"))) : /^[0-7]*$/.test(octal) ? parseInt(octal || "0", 8) : NaN;
     const mode = parseInt(str(100, 8).trim() || "0", 8);
     const type = String.fromCharCode(h[156] || 48);
     const dataStart = off + 512;
+    if (!(dataStart + size <= buf.length)) break; // unreadable size or cut-off data: reported below
     const data = buf.subarray(dataStart, dataStart + size);
     off = dataStart + Math.ceil(size / 512) * 512;
 
@@ -108,6 +112,8 @@ export function readTar(
     }
     files.push({ path, content: Buffer.from(data), executable: (mode & 0o111) !== 0 });
   }
+  // A real archive has only zero padding after the point where reading stopped. Anything else is content nobody looked at.
+  if (buf.subarray(off).some((b) => b !== 0)) skipped.push({ path: "(archive)", reason: "archive not fully read" });
   return { files, skipped };
 }
 
@@ -161,9 +167,10 @@ export function readZip(buf: Buffer, limits = { maxFiles: 2000, maxFileBytes: 1_
     }
   }
   if (eocd < 0) throw new Error("Not a zip archive");
-  const count = buf.readUInt16LE(eocd + 10);
   let off = buf.readUInt32LE(eocd + 16);
-  for (let n = 0; n < count && off + 46 <= buf.length; n++) {
+  // Walk the central directory by its stated size, as Python's zipfile does, not by the entry count.
+  const end = off + buf.readUInt32LE(eocd + 12);
+  while (off + 46 <= Math.min(end, eocd)) {
     if (buf.readUInt32LE(off) !== 0x02014b50) break;
     const flags = buf.readUInt16LE(off + 8);
     const method = buf.readUInt16LE(off + 10);
@@ -193,6 +200,7 @@ export function readZip(buf: Buffer, limits = { maxFiles: 2000, maxFileBytes: 1_
       files.push({ path, content, executable: ((extAttr >>> 16) & 0o111) !== 0 });
     }
   }
+  if (off !== end) skipped.push({ path: "(archive)", reason: "archive not fully read" });
   return { files, skipped };
 }
 
@@ -201,6 +209,8 @@ export interface ResolvedDep {
   range: string;
   version?: string;
   hasInstallScript?: boolean;
+  /** The spec is a git repository, URL or path: npm fetches it from somewhere this tool does not look. */
+  nonRegistry?: boolean;
 }
 
 /**
@@ -212,6 +222,10 @@ export async function resolveNpmDeps(deps: Record<string, string>, max = 60): Pr
   const entries = Object.entries(deps).slice(0, max);
   return Promise.all(
     entries.map(async ([name, range]) => {
+      // "alias": "npm:real-name@range" installs real-name.
+      const alias = /^npm:(@?[^@]+)(?:@(.*))?$/.exec(range);
+      if (alias) [name, range] = [alias[1]!, alias[2] ?? "*"];
+      if (/[:/]/.test(range)) return { name, range, nonRegistry: true };
       try {
         const enc = name.startsWith("@") ? "@" + encodeURIComponent(name.slice(1)) : encodeURIComponent(name);
         const doc = await getJson<{ "dist-tags": Record<string, string>; versions: Record<string, { hasInstallScript?: boolean }> }>(
@@ -220,7 +234,8 @@ export async function resolveNpmDeps(deps: Record<string, string>, max = 60): Pr
           10000,
         );
         const latest = doc["dist-tags"].latest;
-        const version = latest && semver.satisfies(latest, range) ? latest : semver.maxSatisfying(Object.keys(doc.versions), range) ?? undefined;
+        const tagged = Object.hasOwn(doc["dist-tags"], range) ? doc["dist-tags"][range] : undefined;
+        const version = tagged ?? (latest && semver.satisfies(latest, range) ? latest : semver.maxSatisfying(Object.keys(doc.versions), range) ?? undefined);
         return { name, range, version, hasInstallScript: version ? Boolean(doc.versions[version]?.hasInstallScript) : undefined };
       } catch {
         return { name, range };

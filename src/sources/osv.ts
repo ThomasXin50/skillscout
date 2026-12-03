@@ -17,16 +17,12 @@ export interface PkgVersion {
 }
 
 interface BatchResp {
-  results: { vulns?: { id: string; modified?: string }[] }[];
+  results: { vulns?: { id: string; modified?: string }[]; next_page_token?: string }[];
 }
 
-interface VulnDetail {
-  id: string;
-  summary?: string;
-  aliases?: string[];
-  database_specific?: { severity?: string };
-}
+const FAILED = "OSV lookup failed, so known malware and vulnerabilities were not checked";
 
+/** `error` means the lookup did not run: the caller must not treat the package as checked. */
 export async function osvFindings(pkgs: PkgVersion[]): Promise<{ findings: Finding[]; error?: string }> {
   if (pkgs.length === 0) return { findings: [] };
   let batch: BatchResp;
@@ -41,44 +37,38 @@ export async function osvFindings(pkgs: PkgVersion[]): Promise<{ findings: Findi
       20000,
     );
   } catch (e) {
-    return { findings: [], error: `OSV lookup failed: ${(e as Error).message}` };
+    return { findings: [], error: `${FAILED}: ${sanitize((e as Error).message, 120)}` };
   }
+  // One answer per query, in order. Anything else cannot be matched to the packages asked about.
+  if (!Array.isArray(batch?.results) || batch.results.length !== pkgs.length) return { findings: [], error: `${FAILED}: unexpected response` };
 
   const findings: Finding[] = [];
-  const details = new Map<string, Promise<VulnDetail | undefined>>();
-  const detail = (id: string) => {
-    if (!details.has(id)) details.set(id, getJson<VulnDetail>(`https://api.osv.dev/v1/vulns/${encodeURIComponent(id)}`, {}, 10000).catch(() => undefined));
-    return details.get(id)!;
-  };
-
-  await Promise.all(
-    batch.results.map(async (r, i) => {
-      const p = pkgs[i]!;
-      const ids = (r.vulns ?? []).map((v) => v.id);
-      if (!ids.length) return;
-      const mal = ids.filter((id) => id.startsWith("MAL-"));
-      if (mal.length) {
-        findings.push({
-          rule: "known-malicious-package",
-          severity: "critical",
-          file: p.via,
-          message: `${p.name}@${p.version} is listed as malicious (${mal.slice(0, 3).join(", ")})`,
-        });
-      }
-      const vulns = ids.filter((id) => !id.startsWith("MAL-"));
-      if (!vulns.length) return;
-      const ds = await Promise.all(vulns.slice(0, 5).map(detail));
-      const sevs = ds.map((d) => (d?.database_specific?.severity ?? "").toUpperCase());
-      const worst = ["CRITICAL", "HIGH", "MODERATE", "MEDIUM", "LOW"].find((s) => sevs.includes(s)) ?? "UNKNOWN";
-      // A known bug is not malice: it goes to review, never block on its own.
+  batch.results.forEach((r, i) => {
+    const p = pkgs[i]!;
+    const ids = (r?.vulns ?? []).map((v) => String(v.id));
+    const mal = ids.filter((id) => id.startsWith("MAL-"));
+    if (mal.length) {
+      findings.push({
+        rule: "known-malicious-package",
+        severity: "critical",
+        file: p.via,
+        message: `${p.name}@${p.version} is listed as malicious (${sanitize(mal.slice(0, 3).join(", "), 80)})`,
+      });
+    }
+    // A known bug is not malice: it goes to review, never block on its own.
+    const vulns = ids.filter((id) => !id.startsWith("MAL-"));
+    if (vulns.length) {
       findings.push({
         rule: "known-vulnerability",
-        severity: worst === "LOW" ? "low" : "medium",
+        severity: "medium",
         file: p.via,
-        message: `${p.name}@${p.version} has ${vulns.length} known vulnerabilit${vulns.length === 1 ? "y" : "ies"} (worst: ${worst.toLowerCase()})`,
+        message: `${p.name}@${p.version} has ${vulns.length} known vulnerabilit${vulns.length === 1 ? "y" : "ies"}`,
         excerpt: sanitize(vulns.slice(0, 4).join(", "), 120),
       });
-    }),
-  );
+    }
+    if (r?.next_page_token) {
+      findings.push({ rule: "advisories-not-all-read", severity: "medium", file: p.via, message: `${p.name}@${p.version} has more advisories than OSV returned in one answer; the rest were not read` });
+    }
+  });
   return { findings };
 }
