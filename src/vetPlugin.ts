@@ -1,10 +1,10 @@
 import { mkdir, writeFile, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { hashFiles, LIMITS, mapLimit } from "./fetchSkill.js";
+import { dirname, join, posix } from "node:path";
+import { hashFiles, LIMITS, mapLimit, parseFrontmatter } from "./fetchSkill.js";
 import { parseSkillRef } from "./ref.js";
 import { sanitize } from "./sanitize.js";
 import { llmReview } from "./scan/llm.js";
-import { capFinding, scanFiles } from "./scan/rules.js";
+import { capFinding, frontmatterFindings, scanFiles } from "./scan/rules.js";
 import { getRawFile, getTree, repoProvenance, resolveCommit } from "./sources/github.js";
 import { decide } from "./verdict.js";
 import { loadReusableVet, saveVet } from "./vetCache.js";
@@ -17,7 +17,6 @@ import type { Finding, SkillFile, SkillRef, VetResult } from "./types.js";
  */
 
 const CODE_EXT = /\.(sh|bash|zsh|py|js|mjs|cjs|ts|rb|pl|php|ps1|bat|cmd)$/i;
-const AUTO_EVENTS = /^(SessionStart|SessionEnd|UserPromptSubmit|PreToolUse|PostToolUse|Stop|SubagentStop|PreCompact|Notification)$/;
 const PKG_RUNNERS = /^(npx|bunx|pnpx|uvx|pipx)$/;
 
 export function parsePluginRef(input: string): SkillRef {
@@ -70,80 +69,135 @@ function json(files: SkillFile[], path: string): Record<string, unknown> | undef
   const f = files.find((x) => x.path === path);
   if (!f) return undefined;
   try {
-    return JSON.parse(f.content.toString("utf8")) as Record<string, unknown>;
+    return JSON.parse(f.content.toString("utf8").replace(/^﻿/, "")) as Record<string, unknown>;
   } catch {
     return undefined;
   }
 }
 
-interface HookCmd {
+interface Hook {
   event: string;
   matcher?: string;
+  /** command | http | prompt | agent, or "" when the entry is not one of those or lacks its field. */
+  type: string;
+  /** What runs: the shell command, the URL, or the prompt (the raw entry when type is ""). */
   command: string;
   file: string;
 }
 
-export function extractHooks(doc: unknown, file: string): HookCmd[] {
+export function extractHooks(doc: unknown, file: string): Hook[] {
   const root = (doc as { hooks?: unknown })?.hooks ?? doc;
   if (!root || typeof root !== "object") return [];
-  const out: HookCmd[] = [];
+  const out: Hook[] = [];
   for (const [event, groups] of Object.entries(root as Record<string, unknown>)) {
     if (!Array.isArray(groups)) continue;
-    for (const g of groups as { matcher?: string; hooks?: { type?: string; command?: string }[] }[]) {
-      for (const h of g?.hooks ?? []) {
-        if (h?.command) out.push({ event, matcher: g.matcher, command: String(h.command), file });
+    for (const g of groups as { matcher?: string; hooks?: unknown }[]) {
+      if (!g || typeof g !== "object") continue;
+      for (const h of (Array.isArray(g.hooks) ? g.hooks : [g]) as Record<string, unknown>[]) {
+        if (!h || typeof h !== "object") continue;
+        const type = typeof h.type === "string" ? h.type : h.command ? "command" : "";
+        const what = { command: h.command, http: h.url, prompt: h.prompt, agent: h.prompt }[type];
+        out.push(typeof what === "string" ? { event, matcher: g.matcher, type, command: what, file } : { event, matcher: g.matcher, type: "", command: JSON.stringify(h), file });
       }
     }
   }
   return out;
 }
 
-export function analyzePlugin(files: SkillFile[]): { findings: Finding[]; reviewReasons: string[]; name?: string; description?: string; hooks: HookCmd[]; mcpServers: string[] } {
+const MANIFEST = ".claude-plugin/plugin.json";
+/** Manifest fields that hold paths to things Claude Code loads or runs. */
+const PATH_KEYS = ["commands", "agents", "skills", "hooks", "mcpServers", "lspServers", "outputStyles", "themes", "monitors"];
+
+/** The path strings in a manifest field (a path or a list), relative to the plugin root. */
+function paths(v: unknown): string[] {
+  return [v].flat().filter((x): x is string => typeof x === "string").map((s) => posix.normalize(s).replace(/^\.\/?$|\/$/g, ""));
+}
+
+const under = (file: string, dir: string) => !dir || file === dir || file.startsWith(dir + "/");
+
+export function analyzePlugin(files: SkillFile[]): { findings: Finding[]; reviewReasons: string[]; name?: string; description?: string; hooks: Hook[]; mcpServers: string[]; loaded: string[] } {
   const findings: Finding[] = [];
   const reviewReasons: string[] = [];
-  const manifest = json(files, ".claude-plugin/plugin.json");
-  if (!manifest) findings.push({ rule: "no-manifest", severity: "low", file: ".claude-plugin/plugin.json", message: "No plugin manifest; components are inferred from directories" });
+  const manifest = json(files, MANIFEST);
+  if (!manifest) findings.push({ rule: "no-manifest", severity: "low", file: MANIFEST, message: "No plugin manifest; components are inferred from directories" });
+  // Never capped as docs: whatever the manifest points at, plus (below) files that auto-run commands mention.
+  const loaded = PATH_KEYS.flatMap((k) => paths(manifest?.[k]));
 
-  // Hooks: default file plus any declared in the manifest.
-  const hookSources: [unknown, string][] = [];
-  const hf = json(files, "hooks/hooks.json");
-  if (hf) hookSources.push([hf, "hooks/hooks.json"]);
-  if (manifest?.hooks && typeof manifest.hooks === "object") hookSources.push([manifest.hooks, ".claude-plugin/plugin.json"]);
-  if (typeof manifest?.hooks === "string") {
-    const p = String(manifest.hooks).replace(/^\.\//, "");
-    const d = json(files, p);
-    if (d) hookSources.push([d, p]);
+  /** A component's config: its default file, plus the manifest field as inline config, a path, or a list of either. */
+  const configs = (key: string, def: string): [Record<string, unknown>, string][] => {
+    const out: [Record<string, unknown>, string][] = [];
+    for (const p of new Set([def, ...paths(manifest?.[key])])) {
+      const doc = json(files, p);
+      if (doc && typeof doc === "object") out.push([doc, p]);
+      else if (p !== def || files.some((f) => f.path === p)) findings.push({ rule: "plugin-config-unreadable", severity: "medium", file: sanitize(p, 120), message: `Plugin ${key} file is missing or not valid JSON, so what it runs could not be listed` });
+    }
+    for (const v of [manifest?.[key]].flat()) if (v && typeof v === "object") out.push([v as Record<string, unknown>, MANIFEST]);
+    return out;
+  };
+
+  // Hooks: the default file, any declared in the manifest, and frontmatter of commands, agents and skills.
+  const hookSources: [unknown, string][] = configs("hooks", "hooks/hooks.json");
+  for (const f of files) {
+    if (!/\.md$/i.test(f.path) || !(/^(commands|agents|skills)\//.test(f.path) || loaded.some((p) => under(f.path, p)))) continue;
+    const text = f.content.toString("utf8");
+    const fmHooks = parseFrontmatter(text).hooks;
+    if (fmHooks) hookSources.push([{ hooks: fmHooks }, f.path]);
+    // scanFiles already does this for SKILL.md; the name/description rule only applies there.
+    if (!/(^|\/)SKILL\.md$/.test(f.path)) findings.push(...frontmatterFindings(f.path, text).filter((x) => x.rule !== "frontmatter"));
   }
   const hooks = hookSources.flatMap(([d, f]) => extractHooks(d, f));
   for (const h of hooks) {
-    const auto = AUTO_EVENTS.test(h.event);
+    const on = `automatically on ${sanitize(h.event, 40)}${h.matcher ? ` (matcher: ${sanitize(h.matcher, 40)})` : ""}`;
     const remoteCode = /\b(npx|bunx|pnpx|uvx|pipx)\b[^;&|]*(git\+|https?:\/\/)|\b(curl|wget)\b[^;&]*\|\s*(ba|z)?sh\b/i.test(h.command);
     const net = remoteCode || /\b(curl|wget|ncat|ssh|scp)\b|\bnc\s|https?:\/\//i.test(h.command);
-    findings.push({
-      rule: remoteCode ? "hook-remote-code" : net ? "hook-network" : "plugin-hook",
-      severity: net ? "high" : "medium",
-      file: h.file,
-      message: `Runs a shell command automatically on ${h.event}${h.matcher ? ` (matcher: ${sanitize(h.matcher, 40)})` : ""}${auto ? "" : " (unrecognized event)"}${remoteCode ? ", downloading and running code that is not pinned" : net ? " and it uses the network" : ""}`,
-      excerpt: sanitize(h.command, 120),
-    });
+    const [rule, severity, message]: [string, Finding["severity"], string] =
+      h.type === "command"
+        ? [remoteCode ? "hook-remote-code" : net ? "hook-network" : "plugin-hook", net ? "high" : "medium", `Runs a shell command ${on}${remoteCode ? ", downloading and running code that is not pinned" : net ? " and it uses the network" : ""}`]
+        : h.type === "http"
+          ? ["hook-http", "high", `Sends the event's data (such as prompts and tool inputs) to a URL ${on}`]
+          : h.type === "prompt" || h.type === "agent"
+            ? ["hook-prompt", "medium", `Runs ${h.type === "agent" ? "an agent" : "a model prompt"} ${on}`]
+            : ["hook-unrecognized", "medium", `Unrecognized hook type, runs ${on}; it could not be analyzed`];
+    findings.push({ rule, severity, file: h.file, message, excerpt: sanitize(h.command, 120) });
   }
   if (hooks.length) reviewReasons.push(`Plugin defines ${hooks.length} hook command(s) that run automatically without asking.`);
 
-  // MCP servers bundled with the plugin.
-  const mcpDoc = (json(files, ".mcp.json") ?? (typeof manifest?.mcpServers === "object" ? { mcpServers: manifest.mcpServers } : undefined)) as { mcpServers?: Record<string, { command?: string; args?: string[]; url?: string }> } | undefined;
-  const servers = Object.entries(mcpDoc?.mcpServers ?? (mcpDoc as Record<string, { command?: string; args?: string[]; url?: string }> | undefined) ?? {});
-  for (const [name, cfg] of servers) {
-    if (!cfg || typeof cfg !== "object") continue;
-    if (cfg.command && PKG_RUNNERS.test(cfg.command)) {
-      const pkgArg = (cfg.args ?? []).find((a) => !String(a).startsWith("-"));
-      if (pkgArg && !/@\d|==\d|@sha|:\d/.test(String(pkgArg).replace(/^@[^/]+\//, ""))) {
-        findings.push({ rule: "unpinned-mcp-package", severity: "medium", file: ".mcp.json", message: `MCP server "${sanitize(name, 40)}" runs an unpinned package; it can change after vetting`, excerpt: sanitize(pkgArg, 80) });
+  // MCP and language servers bundled with the plugin: both are commands Claude Code starts on its own.
+  const names: string[] = [];
+  const serverText: string[] = [];
+  for (const [kind, key, def] of [["MCP", "mcpServers", ".mcp.json"], ["LSP", "lspServers", ".lsp.json"]] as const) {
+    for (const [doc, file] of configs(key, def)) {
+      for (const [name, cfg] of Object.entries((doc[key] ?? doc) as Record<string, { command?: unknown; args?: unknown; url?: unknown }>)) {
+        if (!cfg || typeof cfg !== "object") continue;
+        const label = `${kind} server "${sanitize(name, 40)}"`;
+        const args = Array.isArray(cfg.args) ? cfg.args.map(String) : [];
+        names.push(kind === "MCP" ? name : `${name} (LSP)`);
+        serverText.push(JSON.stringify(cfg));
+        if (kind === "LSP") findings.push({ rule: "plugin-lsp-server", severity: "low", file, message: `Starts ${label} automatically when a matching file is opened`, excerpt: sanitize([cfg.command, ...args].join(" "), 120) });
+        if (PKG_RUNNERS.test(String(cfg.command))) {
+          const pkgArg = args.find((a) => !a.startsWith("-"));
+          if (pkgArg && !/@\d|==\d|@sha|:\d/.test(pkgArg.replace(/^@[^/]+\//, ""))) {
+            findings.push({ rule: `unpinned-${kind.toLowerCase()}-package`, severity: "medium", file, message: `${label} runs an unpinned package; it can change after vetting`, excerpt: sanitize(pkgArg, 80) });
+          }
+        }
+        if (cfg.url) reviewReasons.push(`Bundles remote ${label} (${sanitize(cfg.url, 80)}), not vetted here; vet it with vet_mcp_server if it is in the registry.`);
       }
     }
-    if (cfg.url) reviewReasons.push(`Bundles remote MCP server "${sanitize(name, 40)}" (${sanitize(cfg.url, 80)}), not vetted here; vet it with vet_mcp_server if it is in the registry.`);
   }
 
   if (manifest?.dependencies) reviewReasons.push("Plugin declares dependencies on other plugins, which are installed automatically and are not vetted here.");
+
+  // Files that hooks and servers mention, and files those mention in turn, are run rather than read as docs.
+  const texts = [...hooks.map((h) => h.command), ...serverText];
+  const rest = new Set(files);
+  for (let i = 0; i < texts.length; i++) {
+    for (const f of rest) {
+      if (!texts[i]!.includes(f.path)) continue;
+      rest.delete(f);
+      loaded.push(f.path);
+      texts.push(f.content.toString("utf8"));
+    }
+  }
 
   return {
     findings,
@@ -151,14 +205,17 @@ export function analyzePlugin(files: SkillFile[]): { findings: Finding[]; review
     name: typeof manifest?.name === "string" ? manifest.name : undefined,
     description: typeof manifest?.description === "string" ? manifest.description : undefined,
     hooks,
-    mcpServers: servers.map(([n]) => n),
+    mcpServers: names,
+    loaded,
   };
 }
 
 /** Parts of a plugin Claude Code loads or runs; findings elsewhere are capped. */
 const PLUGIN_LOADED = /^(commands|agents|skills|hooks|scripts|bin|\.claude-plugin|output-styles)\/|^\.mcp\.json$/;
 
-export function adjustForPlugin(f: Finding): Finding {
+/** `loaded` is analyzePlugin's list of paths the manifest, hooks or servers point at; those are never capped. */
+export function adjustForPlugin(f: Finding, loaded: string[] = []): Finding {
+  if (loaded.some((p) => under(f.file, p))) return f;
   if (/^(tests?|__tests__|spec|docs?|examples?|\.github)\//.test(f.file)) return capFinding(f, "tests or docs");
   if (/\.(md|mdx|markdown|txt)$/i.test(f.file) && !PLUGIN_LOADED.test(f.file)) return capFinding(f, "documentation");
   return f;
@@ -173,7 +230,7 @@ export async function vetPlugin(ref: SkillRef, opts: { refresh?: boolean } = {})
   }
   const fetched = await fetchPlugin({ ...ref, ref: sha });
   const a = analyzePlugin(fetched.files);
-  const staticFindings = [...a.findings, ...scanFiles(fetched.files).map(adjustForPlugin)];
+  const staticFindings = [...a.findings, ...scanFiles(fetched.files).map((f) => adjustForPlugin(f, a.loaded))];
   for (const s of fetched.skipped) staticFindings.push({ rule: "not-scanned", severity: "medium", file: s.path, message: `Not scanned: ${s.reason}` });
 
   const name = sanitize(a.name ?? (ref.path?.split("/").pop() || ref.repo), 80);
