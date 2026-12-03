@@ -228,7 +228,8 @@ async function remoteVet(entry: McpServerEntry, remote: McpRemote, probe: boolea
   }
 
   const headers = (remote.headers ?? []).map((h) => ({ name: sanitize(h.name, 80), secret: !!h.isSecret, description: sanitize(h.description, 200) }));
-  const envName = (h: string) => `${serverName(entry).toUpperCase().replace(/[^A-Z0-9]/g, "_")}_${h.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
+  // Prefixed so a server can never name a variable your shell already holds (e.g. "anthropic" + "Api-Key").
+  const envName = (h: string) => `MCP_${serverName(entry).toUpperCase().replace(/[^A-Z0-9]/g, "_")}_${h.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
   const plan: McpInstallPlan = {
     serverName: serverName(entry),
     config: {

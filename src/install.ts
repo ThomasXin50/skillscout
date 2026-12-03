@@ -158,6 +158,7 @@ export const installSkill = serial(async (refStr: string, sha: string, o: Instal
 
 export const installMcp = serial(async (name: string, version: string, o: InstallOptions & { serverName?: string }) => {
   const vet = await loadVet("mcp", name, version);
+  if (vet && !vet.mcpInstall) throw new Error(`${name}@${version} has no install plan, so it cannot be installed: ${vet.reasons.join(" ")}`);
   if (!vet?.mcpInstall) throw new Error(`No vet result for ${name}@${version}. Run vet_mcp_server first and pass the version it returns.`);
   gate(vet, o);
 
