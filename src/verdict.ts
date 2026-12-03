@@ -40,11 +40,24 @@ export interface VerdictInput {
    * signatures; the model can tell a detection pattern from a payload.
    */
   reviewMayDowngradeStatic?: boolean;
+  /**
+   * MCP packages only: files other than code that the model review left out for
+   * length do not force "review", because the agent never loads a package's docs.
+   * Unset (skills, plugins, remote tool descriptions), any omitted file does.
+   */
+  omittedDocsAreInert?: boolean;
 }
 
 /** Signals a model review never overrules. */
 const NEVER_DOWNGRADE = new Set(["known-malicious-package", "hidden-unicode", "bundled-binary"]);
 const DOC_FILE = /\.(md|mdx|markdown|txt)$/i;
+/** Model findings that mean the content tried to steer an agent; never compatible with "allow" or a downgrade. */
+const INJECTION_RULES = new Set(["llm:prompt_injection", "llm:hidden_instructions"]);
+
+/** The model's stated risk, raised to its own worst finding: a "low" rating with a critical finding is critical. */
+export function llmEffectiveRisk(llm: LlmReview): RiskLevel {
+  return (llm.findings ?? []).reduce<RiskLevel>((m, f) => (RISK_RANK[severityToRisk(f.severity)] > RISK_RANK[m] ? severityToRisk(f.severity) : m), llm.risk ?? "safe");
+}
 
 /** Why a static block may not be downgraded, or undefined if it may. */
 export function downgradeBlocker(input: VerdictInput): string | undefined {
@@ -54,6 +67,7 @@ export function downgradeBlocker(input: VerdictInput): string | undefined {
   if (llm.risk !== "safe" && llm.risk !== "low") return `model review rated it ${llm.risk}`;
   if (llm.matchesDescription === false) return "behavior does not match the description";
   if ((llm.findings ?? []).some((f) => f.severity === "high" || f.severity === "critical")) return "model review raised its own high finding";
+  if ((llm.findings ?? []).some((f) => INJECTION_RULES.has(f.rule))) return "model review found injected or hidden instructions";
   const blocking = input.staticFindings.filter((f) => f.severity === "critical" || f.severity === "high");
   const seen = new Set(llm.reviewedFiles ?? []);
   for (const f of blocking) {
@@ -69,8 +83,11 @@ export function downgradeBlocker(input: VerdictInput): string | undefined {
  *  - any critical signal, or a high static finding  -> block
  *  - high from the reviewer model or partners        -> review (models/partners can be wrong; a human decides)
  *  - medium from anywhere                            -> review
+ *  - the model's rating is its stated risk or its worst finding, whichever is higher
+ *  - model found injected/hidden instructions, or credential access plus network access -> review
  *  - no semantic review AND executable code          -> review (static rules alone are not enough for code)
- *  - semantic review that skipped some code files    -> review (a partial review is not a clean one)
+ *  - semantic review failed with an error            -> review
+ *  - semantic review that skipped some files         -> review (a partial review is not a clean one)
  *  - otherwise                                       -> allow
  * "allow" never means "proven safe"; it means nothing we checked raised a flag.
  */
@@ -103,14 +120,27 @@ export function decide(input: VerdictInput): { verdict: Verdict; risk: RiskLevel
   }
 
   const llm = input.llm;
+  const llmRisk = llmEffectiveRisk(llm);
   if (llm.status === "ok" && llm.risk) {
-    bump(llm.risk);
-    if (llm.risk === "critical") {
+    bump(llmRisk);
+    const basis = llmRisk === llm.risk ? "rated it" : `rated it ${llm.risk} but raised a finding that is`;
+    if (llmRisk === "critical") {
       block = true;
-      reasons.push("Semantic review rated it critical.");
-    } else if (llm.risk === "high" || llm.risk === "medium") {
+      reasons.push(`Semantic review ${basis} critical.`);
+    } else if (llmRisk === "high" || llmRisk === "medium") {
       review = true;
-      reasons.push(`Semantic review rated it ${llm.risk}.`);
+      reasons.push(`Semantic review ${basis} ${llmRisk}.`);
+    }
+    if ((llm.findings ?? []).some((f) => INJECTION_RULES.has(f.rule))) {
+      bump("medium");
+      review = true;
+      reasons.push("Semantic review found injected or hidden instructions.");
+    }
+    const caps = llm.capabilities ?? [];
+    if (caps.includes("reads_credentials") && caps.includes("network_access")) {
+      bump("medium");
+      review = true;
+      reasons.push("Semantic review: it reads credentials and has network access (reads_credentials + network_access).");
     }
     if (llm.matchesDescription === false) {
       review = true;
@@ -125,10 +155,23 @@ export function decide(input: VerdictInput): { verdict: Verdict; risk: RiskLevel
         `Semantic review did not read ${unreviewed.length} of ${input.codeFiles!.length} code file(s), e.g. ${unreviewed.slice(0, 2).map((p) => sanitize(p, 80)).join(", ")}. Its rating covers only the files it read.`,
       );
     }
+    const omitted = input.omittedDocsAreInert ? [] : (llm.omittedFiles ?? []).filter((p) => !unreviewed.includes(p));
+    if (omitted.length) {
+      bump("unknown");
+      review = true;
+      reasons.push(
+        `Semantic review left out ${omitted.length} file(s) for length, e.g. ${omitted.slice(0, 2).map((p) => sanitize(p, 80)).join(", ")}. Its rating covers only the files it read.`,
+      );
+    }
   } else if (llm.status === "refused") {
     bump("high");
     review = true;
     reasons.push("Semantic reviewer refused to process the content.");
+  } else if (llm.status === "error" || llm.status === "ok") {
+    // "ok" without a rating is a malformed review; treat it like a failed one.
+    bump("unknown");
+    review = true;
+    reasons.push(`Model review failed: ${sanitize(llm.reason ?? "no rating returned", 240)}`);
   } else if (input.hasCode) {
     bump("unknown");
     review = true;
@@ -155,7 +198,7 @@ export function decide(input: VerdictInput): { verdict: Verdict; risk: RiskLevel
 
   if (block) {
     const blockedByStaticOnly =
-      !(llm.status === "ok" && llm.risk === "critical") &&
+      !(llm.status === "ok" && llmRisk === "critical") &&
       !input.partnerAudits.some((a) => normalizePartnerRisk(a) === "critical") &&
       input.staticFindings.some((f) => f.severity === "critical" || f.severity === "high");
     if (blockedByStaticOnly && downgradeBlocker(input) === undefined) {

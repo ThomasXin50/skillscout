@@ -84,6 +84,8 @@ export interface LlmReview {
   reason?: string;
   /** Paths the reviewer actually saw (files can be omitted for length). */
   reviewedFiles?: string[];
+  /** Text files left out of the review for length. */
+  omittedFiles?: string[];
 }
 
 export interface VetResult {

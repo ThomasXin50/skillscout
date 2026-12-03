@@ -148,6 +148,7 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
     reviewReasons,
     // Package source only. Remote servers have tool descriptions (markdown), which never downgrade anyway.
     reviewMayDowngradeStatic: true,
+    omittedDocsAreInert: hasCode, // true for packages only; remote tool descriptions are what the agent loads
   });
 
   const result: VetResult = {
