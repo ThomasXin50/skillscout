@@ -3,3 +3,4 @@ dist
 .skillscout-cache
 *.log
 eval/.data
+.claude/worktrees/
