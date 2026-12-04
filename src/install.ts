@@ -9,10 +9,8 @@ import { loadVet } from "./vetCache.js";
 import { hasMcpServer, mcpConfigFile, setMcpServer, writeAtomic } from "./mcpConfig.js";
 import { fetchPlugin, parsePluginRef, writePluginFiles } from "./vetPlugin.js";
 import { userClaudeDir } from "./paths.js";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { claudeCliHint, execClaude } from "./claudeCli.js";
 
-const exec = promisify(execFile);
 const MARKETPLACE = "skillscout";
 import type { LockEntry, Lockfile, VetResult } from "./types.js";
 
@@ -417,10 +415,10 @@ async function otherPins(name: string, own: string, projectDir: string): Promise
 /** `cwd` matters for --scope project: the CLI resolves the project from its working directory. */
 async function claude(args: string[], cwd?: string): Promise<string> {
   try {
-    const { stdout } = await exec("claude", args, { timeout: 120000, ...(cwd ? { cwd } : {}) });
+    const { stdout } = await execClaude(args, { timeout: 120000, ...(cwd ? { cwd } : {}) });
     return stdout;
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") throw new Error(`The claude CLI is required for plugins. Run manually: claude ${args.join(" ")}`);
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") throw new Error(`The claude CLI is required for plugins. Run manually: claude ${args.join(" ")}${claudeCliHint()}`);
     const err = e as { stderr?: string; message: string };
     throw new Error(`claude ${args.slice(0, 3).join(" ")} failed: ${(err.stderr || err.message).slice(0, 400)}`);
   }
