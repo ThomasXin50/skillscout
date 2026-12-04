@@ -4,18 +4,19 @@ import { llmReview } from "./scan/llm.js";
 import { capFinding, scanFiles } from "./scan/rules.js";
 import { repoProvenance } from "./sources/github.js";
 import { getMcpServer, type McpPackage, type McpRemote, type McpServerEntry } from "./sources/mcpRegistry.js";
-import { npmTarballFiles, npmVersion, npmWeeklyDownloads, pypiFiles, pypiVersion, resolveNpmDeps } from "./sources/packages.js";
-import { osvFindings } from "./sources/osv.js";
+import { npmTarballFiles, npmVersion, npmWeeklyDownloads, pypiDepNames, pypiFiles, pypiVersion, resolveNpmDeps } from "./sources/packages.js";
+import { osvFindings, osvMalicious } from "./sources/osv.js";
 import { planFindings } from "./planSafety.js";
 import { probeRemote } from "./sources/remoteProbe.js";
 import { decide } from "./verdict.js";
-import { saveVet } from "./vetCache.js";
-import type { Finding, McpInstallPlan, Provenance, VetResult } from "./types.js";
+import { loadReusableVet, saveVet } from "./vetCache.js";
+import type { Finding, LlmReview, McpInstallPlan, Provenance, VetResult } from "./types.js";
 
 // Lifecycle scripts that run when a *published* package is installed (prepare does not).
 const INSTALL_SCRIPTS = ["preinstall", "install", "postinstall"];
 const REVIEW_EXT = /\.(m?[jt]s|cjs|py|json|md|toml|cfg)$/i;
 const SKIP_DIRS = /(^|\/)(test|tests|__tests__|examples?|docs?|\.github)\//i;
+const MAX_DEPS = 60;
 
 export interface VetMcpOptions {
   version?: string;
@@ -23,8 +24,16 @@ export interface VetMcpOptions {
   prefer?: "package" | "remote";
   /** Connect to a remote server to list its tools (read-only). Default true. */
   probeRemote?: boolean;
+  /** Run the model review again even if one is cached for the same package files. */
+  refresh?: boolean;
 }
 
+/**
+ * A package's registry lookups (versions, dependencies, advisories) and the scan
+ * run on every call, because their answers change after a version is published.
+ * The model review does not: it is reused for the same package file, under the
+ * policy in vetCache's isReusable. Remote servers are never reused; they can change at any time.
+ */
 export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<VetResult> {
   const entry = await getMcpServer(name, opts.version);
   const findings: Finding[] = [];
@@ -36,6 +45,9 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
   let pin = entry.version;
   let contentHash = "";
   let plan: McpInstallPlan | undefined;
+  /** Cache id naming the distribution and the exact bytes that were scanned. Set for npm and PyPI packages only. */
+  let reviewId: string | undefined;
+  const reviewIdFor = (dist: string, sha256: string) => [entry.name, dist, sha256, entry.description ?? ""].join("\0");
 
   if (entry.status && entry.status !== "active") {
     findings.push({ rule: "registry-status", severity: "medium", file: "registry", message: `Registry status is "${sanitize(entry.status, 20)}"` });
@@ -49,20 +61,30 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
   if (!useRemote && pkg) {
     hasCode = true;
     if (pkg.registryType === "npm") {
-      const { info, publishedAt } = await npmVersion(pkg.identifier, pkg.version);
+      const { info, publishedAt, history } = await npmVersion(pkg.identifier, pkg.version);
       pin = info.version;
       contentHash = info.dist.integrity ?? "";
       if (info.deprecated) findings.push({ rule: "deprecated", severity: "medium", file: "package.json", message: `Package version is deprecated: ${sanitize(info.deprecated, 120)}` });
-      if (publishedAt && Date.now() - Date.parse(publishedAt) < 7 * 86_400_000) notes.push(`Version ${info.version} was published less than 7 days ago.`);
+      findings.push(...newReleaseFindings(info.version, publishedAt, "npm", notes));
+      if (!info.dist.attestations && history.lastWithProvenance) {
+        findings.push({ rule: "provenance-dropped", severity: "medium", file: "npm", message: `Version ${sanitize(info.version, 40)} was published without provenance, but ${sanitize(history.lastWithProvenance, 40)} had it` });
+      }
+      const [publisher, before] = [info._npmUser?.name, history.previous?.publisher];
+      if (publisher && before && publisher !== before) {
+        findings.push({ rule: "publisher-changed", severity: "medium", file: "npm", message: `Published by ${sanitize(publisher, 60)}; the previous version (${sanitize(history.previous!.version, 40)}) was published by ${sanitize(before, 60)}` });
+      }
       const dl = await npmWeeklyDownloads(pkg.identifier);
       if (dl !== undefined) notes.push(`${dl} npm downloads last week.`);
       const repoUrl = typeof info.repository === "string" ? info.repository : info.repository?.url;
       if (entry.repository?.url && repoUrl && normalizeRepo(repoUrl) !== normalizeRepo(entry.repository.url)) {
         findings.push({ rule: "repo-mismatch", severity: "medium", file: "package.json", message: "npm package repository differs from the registry entry's repository" });
       }
-      // Direct dependencies, optional ones included: resolve, flag install scripts, and check package + deps against OSV.
-      const wanted = { ...info.dependencies, ...info.optionalDependencies };
-      const deps = await resolveNpmDeps(wanted);
+      // Direct dependencies, optional and peer ones included (npm installs peers too, unless marked optional):
+      // resolve, flag install scripts, and check package + deps against OSV.
+      const own = { ...info.dependencies, ...info.optionalDependencies };
+      const peers = Object.entries(info.peerDependencies ?? {}).filter(([k]) => !Object.hasOwn(own, k) && !info.peerDependenciesMeta?.[k]?.optional);
+      const wanted = { ...own, ...Object.fromEntries(peers) };
+      const deps = await resolveNpmDeps(wanted, MAX_DEPS);
       for (const d of deps.filter((d) => d.hasInstallScript)) {
         findings.push({ rule: "dependency-install-script", severity: "medium", file: "package.json", message: `Dependency ${d.name}@${d.version} runs install scripts` });
       }
@@ -85,6 +107,7 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
       if (osv.error) reviewReasons.push(osv.error);
 
       const tar = await npmTarballFiles(info.dist.tarball);
+      reviewId = reviewIdFor(`npm:${pkg.identifier}@${info.version}`, tar.sha256);
       files = tar.files.filter((f) => !isBundledDep(f.path));
       skipped = tar.skipped;
       findings.push(...notScannedFindings(skipped, tar.files.filter((f) => isBundledDep(f.path)).map((f) => f.path)));
@@ -92,6 +115,10 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
       const scripts = { ...info.scripts, ...tarballScripts(files) };
       for (const [k, v] of Object.entries(scripts).filter(([k]) => INSTALL_SCRIPTS.includes(k))) {
         findings.push({ rule: "install-script", severity: "high", file: "package.json", message: `Runs an npm "${k}" script on install`, excerpt: sanitize(v, 120) });
+      }
+      // With a binding.gyp at the root and no install or preinstall script, npm runs "node-gyp rebuild" by itself.
+      if ((info.gypfile || [...files, ...skipped].some((f) => f.path === "binding.gyp")) && !scripts.install && !scripts.preinstall) {
+        findings.push({ rule: "native-build-on-install", severity: "medium", file: "binding.gyp", message: "Native build on install: the package has a binding.gyp, so npm runs node-gyp when installing it although no install script is declared" });
       }
       const scanned = scanFiles(files)
         .filter((f) => !(f.rule === "package-install-script" && f.file === "package.json")) // reported just above, precisely
@@ -103,18 +130,29 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
       pin = info.version;
       contentHash = `pypi:${pkg.identifier}==${info.version}`;
       if (info.yanked) findings.push({ rule: "yanked", severity: "medium", file: "pypi", message: "This PyPI release was yanked" });
-      if (info.publishedAt && Date.now() - Date.parse(info.publishedAt) < 7 * 86_400_000) notes.push(`Version ${info.version} was published less than 7 days ago.`);
-      const osv = await osvFindings([{ ecosystem: "PyPI", name: pkg.identifier, version: info.version, via: "pypi" }]);
-      findings.push(...osv.findings);
-      if (osv.error) reviewReasons.push(osv.error);
+      findings.push(...newReleaseFindings(info.version, info.publishedAt, "pypi", notes));
+      // The package at its version, and its direct dependencies by name only: their versions are not resolved, so only malware listings count.
+      const depNames = pypiDepNames(info.requiresDist ?? []);
+      const deps = depNames.slice(0, MAX_DEPS);
+      if (depNames.length > deps.length) reviewReasons.push(`${depNames.length - deps.length} direct dependencies past the first ${deps.length} were not checked.`);
+      const [osv, mal] = await Promise.all([
+        osvFindings([{ ecosystem: "PyPI", name: pkg.identifier, version: info.version, via: "pypi" }]),
+        osvMalicious(deps.map((name) => ({ ecosystem: "PyPI" as const, name, via: `dependency ${name}` }))),
+      ]);
+      findings.push(...osv.findings, ...mal.findings);
+      reviewReasons.push(...new Set([osv.error, mal.error].filter((e): e is string => !!e)));
+      if (deps.length) notes.push(`${deps.length} direct Python dependencies checked by name against known-malware listings; their versions, code and other advisories are not checked.`);
       if (info.dist) {
         try {
           const unpacked = await pypiFiles(info.dist);
+          contentHash = `sha256:${info.dist.sha256}`;
+          reviewId = reviewIdFor(`pypi:${pkg.identifier}@${info.version}`, info.dist.sha256!);
           files = unpacked.files;
           skipped = unpacked.skipped;
           findings.push(...notScannedFindings(skipped));
           findings.push(...scanFiles(files).map(adjustForPackage));
-          notes.push(`Scanned the ${info.dist.kind}; Python dependencies are not checked.`);
+          notes.push(`Scanned the ${info.dist.kind}, verified against the sha256 PyPI publishes.`);
+          if (info.platformWheels) reviewReasons.push(`This release has platform-specific wheels and no pure-Python one: ${info.dist.kind === "sdist" ? "the source distribution" : "one of them"} was scanned, which may not be the file installed on your machine.`);
         } catch (e) {
           reviewReasons.push(`Could not scan the PyPI distribution: ${sanitize((e as Error).message, 120)}`);
         }
@@ -152,9 +190,13 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
   const reviewFiles = files
     .filter((f) => REVIEW_EXT.test(f.path) && !SKIP_DIRS.test(f.path) && !/\.min\.js$|\.map$/.test(f.path))
     .sort((a, b) => priority(a.path) - priority(b.path));
-  const llm = files.length
-    ? await llmReview({ kind: "mcp", name: entry.name, description: entry.description ?? "", files: reviewFiles })
-    : { status: "skipped" as const, reason: "No source or tool descriptions available to review." };
+  const cached = reviewId && !opts.refresh ? await loadReusableVet("mcp", reviewId, pin) : undefined;
+  if (cached) provenance.notes.push(`Model review reused from the vet of the same package file on ${cached.vettedAt.slice(0, 10)}.`);
+  const llm: LlmReview = cached
+    ? { ...cached.llm, findings: cached.staticFindings.filter((f) => f.rule.startsWith("llm:")) }
+    : files.length
+      ? await llmReview({ kind: "mcp", name: entry.name, description: entry.description ?? "", files: reviewFiles })
+      : { status: "skipped" as const, reason: "No source or tool descriptions available to review." };
 
   const { verdict, risk, reasons } = decide({
     staticFindings: findings,
@@ -191,7 +233,16 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
     vettedAt: new Date().toISOString(),
   };
   await saveVet(result);
+  if (reviewId && !cached) await saveVet(result, reviewId);
   return result;
+}
+
+/** A note for a release under a week old, and a finding for one under 72 hours: most malicious releases are caught and removed within days. */
+function newReleaseFindings(version: string, publishedAt: string | undefined, file: string, notes: string[]): Finding[] {
+  const age = publishedAt ? Date.now() - Date.parse(publishedAt) : NaN;
+  if (age < 7 * 86_400_000) notes.push(`Version ${version} was published less than 7 days ago.`);
+  if (!(age < 72 * 3_600_000)) return [];
+  return [{ rule: "very-new-release", severity: "medium", file, message: `Very new release: version ${sanitize(version, 40)} was published less than 72 hours ago, and most malicious releases are caught within days` }];
 }
 
 async function remoteVet(entry: McpServerEntry, remote: McpRemote, probe: boolean) {

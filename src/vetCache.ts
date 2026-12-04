@@ -57,8 +57,9 @@ export async function loadReusableVet(kind: string, id: string, pin: string): Pr
   return v && isReusable(v) ? v : undefined;
 }
 
-export async function saveVet(v: VetResult): Promise<void> {
-  const p = keyPath(v.kind, v.id, v.sha);
+/** `id` defaults to the result's own id, which is where installs look. vetMcp also files each package result under an id that names the exact files. */
+export async function saveVet(v: VetResult, id: string = v.id): Promise<void> {
+  const p = keyPath(v.kind, id, v.sha);
   await mkdir(join(cacheDir(), "vet"), { recursive: true });
   await writeFile(p, JSON.stringify(v, null, 2));
 }
