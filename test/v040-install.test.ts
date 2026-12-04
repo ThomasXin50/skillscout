@@ -361,7 +361,10 @@ describe("asking the user directly (MCP elicitation)", () => {
     await expect(installMcp("io.test/srv", "1.0.0", opts({ force: true, confirm: no.confirm }))).rejects.toThrow(/user declined/);
     expect(await readdir(project)).toEqual([]);
     const yes = fakeServer(FORM);
-    await installMcp("io.test/srv", "1.0.0", opts({ confirm: yes.confirm }));
+    // The user's yes alone is not enough for a block: the agent must also pass force, and no form is shown without it.
+    await expect(installMcp("io.test/srv", "1.0.0", opts({ confirm: yes.confirm }))).rejects.toThrow(/verdict is BLOCK/);
+    expect(yes.asked).toHaveLength(0);
+    await installMcp("io.test/srv", "1.0.0", opts({ force: true, confirm: yes.confirm }));
     expect(yes.asked[0]!.message).toMatch(/BLOCKED\?\nItem: io\.test\/srv\nVerdict: block/);
     expect((await readLock("project", project)).entries["mcp:srv"]).toMatchObject({ verdict: "block", forced: true });
   });

@@ -39,7 +39,7 @@ Each flag does one thing. `force` does not acknowledge a review, and neither rep
 
 Never set `acknowledge_risk`, `force` or `overwrite` on your own judgment, and never carry an approval from one item over to another.
 
-If your client can show a confirmation form (MCP elicitation), skillscout asks the user itself whenever one of these flags would be needed, and their answer decides: a yes needs no flag, and a no cannot be overridden by one. If the result says the user declined, stop; do not retry unless they ask.
+If your client can show a confirmation form (MCP elicitation), skillscout asks the user itself whenever one of these flags would be needed, and their answer decides: a yes needs no flag, and a no cannot be overridden by one. The one exception is **block**: `force: true` is still required (only after the user insisted), and then the user is asked as well. If the result says the user declined, stop; do not retry unless they ask.
 
 A project-scope install is refused when the project directory resolves to the home directory or a filesystem root (the server was started outside a project). Pass `project_dir` with the project's absolute path, or use `scope: "user"` if that is what the user wants.
 

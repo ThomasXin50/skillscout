@@ -110,6 +110,14 @@ const commitHint = (o: InstallOptions, lockfile: string, what: string, why = "ge
 
 async function gate(v: VetResult, o: InstallOptions): Promise<void> {
   if (v.verdict === "block") {
+    // A block takes both: the agent's force (the user insisted after seeing the findings) and,
+    // where the client can ask, the user's own yes. One click on a form is not enough for a block.
+    if (!o.force) {
+      throw new Error(
+        `Refusing to install ${v.id}: verdict is BLOCK (${v.reasons.join(" ")}). ` +
+          "Show the findings to the user. Only retry with force=true if the user explicitly insists after reviewing them.",
+      );
+    }
     await approve(
       o,
       o.force,

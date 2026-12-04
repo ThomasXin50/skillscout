@@ -248,9 +248,9 @@ server.registerTool(
   },
 );
 
-// When the client supports MCP elicitation, the user is asked in a form and their answer decides: the flags below are then not needed and cannot override a no.
+// When the client supports MCP elicitation, the user is asked in a form and their answer decides: the flags below are then not needed (except force for a block) and cannot override a no.
 const confirm = () => userConfirm(server.server);
-const ASKS_USER = " If the client can show a confirmation form, skillscout asks the user itself about review/block verdicts and overwrites; if they decline, do not retry.";
+const ASKS_USER = " If the client can show a confirmation form, skillscout asks the user itself about review/block verdicts and overwrites (a block still needs force=true first); if they decline, do not retry.";
 
 const gateArgs = {
   acknowledge_risk: z.boolean().optional().describe("Set only after the user has seen this item's findings and approved installing it (verdict = review)."),
