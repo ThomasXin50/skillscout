@@ -1,4 +1,5 @@
 import { parseFrontmatter } from "./fetchSkill.js";
+import { isSkillMd } from "./fileKind.js";
 import { sanitize } from "./sanitize.js";
 import { getRawFile, getTree, githubToken } from "./sources/github.js";
 
@@ -139,7 +140,7 @@ export async function skillDescription(owner: string, repo: string, skill: strin
     }
     if (!(await githubToken())) return undefined;
     if (!treeCache.has(key)) {
-      const paths = getTree(owner, repo, "HEAD").then((t) => t.filter((e) => e.type === "blob" && /(^|\/)SKILL\.md$/.test(e.path)).map((e) => e.path));
+      const paths = getTree(owner, repo, "HEAD").then((t) => t.filter((e) => e.type === "blob" && isSkillMd(e.path)).map((e) => e.path));
       treeCache.set(key, paths);
       paths.catch(() => treeCache.delete(key)); // a failure (rate limit, network) must not stick
     }

@@ -1,5 +1,6 @@
 import { sanitize, scanInvisible, stripInvisible, type InvisibleScan } from "../sanitize.js";
 import { parseFrontmatter } from "../fetchSkill.js";
+import { isDocFile, isSkillMd } from "../fileKind.js";
 import { SEVERITY_ORDER, type Finding, type Severity } from "../types.js";
 
 interface LineRule {
@@ -102,7 +103,7 @@ const MIXED_SCRIPT = new RegExp(
  * will legitimately trip some of them; that is what "review" is for.
  * Two entries may share an id (a shell form and a code form); the file gets the more severe hit.
  */
-export const LINE_RULES: LineRule[] = [
+const LINE_RULES: LineRule[] = [
   // --- Remote code execution / droppers ---
   { id: "pipe-to-shell", severity: "critical", message: "Downloads and pipes remote content into a shell", pattern: new RegExp(String.raw`\b(curl|wget)\b[^\n|]*(\|\s*(tee|cat|gunzip|gzip|zcat|tr|sed)\b[^\n|]{0,200}){0,3}\|\s*(sudo\s+)?${SH}\b`, "i"), adjust: gradePipe, needs: /\|/ },
   { id: "pipe-to-interpreter", severity: "critical", message: "Downloads and pipes remote content into an interpreter", pattern: /\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?(python3?|node|perl|ruby|php)\b/i, adjust: gradePipe, needs: /\|/ },
@@ -281,8 +282,6 @@ export const LINE_RULES: LineRule[] = [
   { id: "mixed-script", severity: "medium", message: "A word mixes Latin with look-alike Cyrillic or Greek letters", pattern: MIXED_SCRIPT, nonAscii: true },
 ];
 
-/** Documentation: graded as docs (a vendor installer in setup notes is medium, not critical). */
-const MARKDOWN = /\.(md|mdx|mdc|markdown|txt)$/i;
 /** Other text an agent reads as instructions: Codex/Cursor config (agents/openai.yaml, AGENTS, .cursorrules). */
 const INSTRUCTION_TEXT = /\.(ya?ml|toml|json)$|(^|\/)\.?[^./]+$/i;
 
@@ -487,8 +486,6 @@ function matchForms(line: string): string[] {
   return norm === clean ? [clean] : [clean, norm];
 }
 
-const RAISED: Record<Severity, Severity> = { info: "low", low: "medium", medium: "high", high: "critical", critical: "critical" };
-
 /**
  * Line rules over text that was spelled in tag characters. It is addressed to the
  * model and hidden from the reader, so every rule applies whatever the file type,
@@ -504,7 +501,7 @@ function decodedFindings(path: string, text: string, decoded: InvisibleScan["dec
         if (rule.id === "network" || rule.nonAscii || !rule.pattern.test(line)) continue; // decoded text is ASCII
         const base = rule.adjust ? rule.adjust(line, true) : rule.severity;
         if (base === null) continue;
-        const severity = RAISED[base];
+        const severity = ONE_UP[base];
         const prev = worst.get(rule.id);
         if (prev && SEVERITY_ORDER[prev.severity] >= SEVERITY_ORDER[severity]) continue;
         worst.set(rule.id, { rule: `decoded:${rule.id}`, severity, file: path, line: lineNo, message: `In hidden tag-character text: ${rule.message}`, excerpt: sanitize(line, 120) });
@@ -532,7 +529,8 @@ export function scanFiles(files: ScanInput[]): Finding[] {
     }
 
     const text = f.content.toString("utf8");
-    const isMd = MARKDOWN.test(f.path);
+    // Documentation, .mdc included: graded as docs (a vendor installer in setup notes is medium, not critical).
+    const isMd = isDocFile(f.path, { mdc: true });
     // Instruction rules also cover config and extensionless text (agents/openai.yaml, AGENTS), but not scripts.
     const isInstruction = isMd || (INSTRUCTION_TEXT.test(f.path) && !f.executable && !text.startsWith("#!"));
 
@@ -567,7 +565,7 @@ export function scanFiles(files: ScanInput[]): Finding[] {
           });
         }
       }
-      if (/(^|\/)SKILL\.md$/.test(f.path)) findings.push(...frontmatterFindings(f.path, text));
+      if (isSkillMd(f.path)) findings.push(...frontmatterFindings(f.path, text));
     }
 
     // Physical lines, plus one extra unit per backslash-continued group (see logicalUnits).
@@ -688,12 +686,6 @@ function lineOf(text: string, index: number): number {
   let n = 1;
   for (let i = 0; i < index && i < text.length; i++) if (text.charCodeAt(i) === 10) n++;
   return n;
-}
-
-export function maxSeverity(findings: Finding[]): Severity | undefined {
-  let best: Severity | undefined;
-  for (const f of findings) if (!best || SEVERITY_ORDER[f.severity] > SEVERITY_ORDER[best]) best = f.severity;
-  return best;
 }
 
 /**

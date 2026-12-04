@@ -27,7 +27,7 @@ export function isPrivate(ip: string): boolean {
 
 type LookupCb = (err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void;
 
-export function guardedLookup(hostname: string, options: object, cb: LookupCb): void {
+function guardedLookup(hostname: string, options: object, cb: LookupCb): void {
   if (isIP(hostname)) {
     if (isPrivate(hostname)) return cb(Object.assign(new Error(`Refusing to connect to private address ${hostname}`), { code: "EPRIVATE" }), "");
     return cb(null, [{ address: hostname, family: isIP(hostname) }]);

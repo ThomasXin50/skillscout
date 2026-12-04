@@ -3,6 +3,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { getRawFile, getTree, resolveCommit, type TreeEntry } from "./sources/github.js";
+import { isSkillMd } from "./fileKind.js";
 import { cacheDir } from "./paths.js";
 import type { FetchedSkill, SkillFile, SkillRef } from "./types.js";
 
@@ -86,7 +87,7 @@ export function hashFiles(files: { path: string; content: Buffer }[]): string {
 }
 
 async function locateSkillDir(ref: SkillRef, sha: string, tree: TreeEntry[]): Promise<string> {
-  const skillMds = tree.filter((e) => e.type === "blob" && /(^|\/)SKILL\.md$/.test(e.path)).map((e) => e.path);
+  const skillMds = tree.filter((e) => e.type === "blob" && isSkillMd(e.path)).map((e) => e.path);
   if (skillMds.length === 0) throw new Error(`${ref.owner}/${ref.repo} contains no SKILL.md files`);
   const dirOf = (p: string) => p.replace(/\/?SKILL\.md$/, "");
   const base = (p: string) => dirOf(p).split("/").pop() ?? "";

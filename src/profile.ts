@@ -48,7 +48,7 @@ export interface ProjectProfile {
 }
 
 /** Rough budget above which installed skill descriptions start to crowd the context. */
-export const SKILL_TOKEN_WARN = 3000;
+const SKILL_TOKEN_WARN = 3000;
 
 export function contextCost(installed: InstalledItem[]): ContextCost {
   const skills = installed.filter((i) => i.kind === "skill");

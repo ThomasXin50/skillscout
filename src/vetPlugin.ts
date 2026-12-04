@@ -1,6 +1,7 @@
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
 import { hashFiles, LIMITS, mapLimit, parseFrontmatter } from "./fetchSkill.js";
+import { isCodeFile, isDocFile, isSkillMd } from "./fileKind.js";
 import { parseSkillRef } from "./ref.js";
 import { sanitize } from "./sanitize.js";
 import { llmReview } from "./scan/llm.js";
@@ -15,8 +16,6 @@ import type { Finding, SkillFile, SkillRef, VetResult } from "./types.js";
  * Hooks run shell commands automatically on agent events, so every hook is
  * surfaced as a finding and any plugin with hooks needs a human look.
  */
-
-const CODE_EXT = /\.(sh|bash|zsh|py|js|mjs|cjs|ts|rb|pl|php|ps1|bat|cmd)$/i;
 
 /** Tools that download a package and run it, and those that do so through a subcommand. */
 const PKG_RUNNERS = new Set(["npx", "bunx", "pnpx", "uvx"]);
@@ -173,7 +172,7 @@ export function analyzePlugin(files: SkillFile[]): { findings: Finding[]; review
     const fmHooks = parseFrontmatter(text).hooks;
     if (fmHooks) hookSources.push([{ hooks: fmHooks }, f.path]);
     // scanFiles already does this for SKILL.md; the name/description rule only applies there.
-    if (!/(^|\/)SKILL\.md$/.test(f.path)) findings.push(...frontmatterFindings(f.path, text).filter((x) => x.rule !== "frontmatter"));
+    if (!isSkillMd(f.path)) findings.push(...frontmatterFindings(f.path, text).filter((x) => x.rule !== "frontmatter"));
   }
   const hooks = hookSources.flatMap(([d, f]) => extractHooks(d, f));
   for (const h of hooks) {
@@ -267,7 +266,7 @@ const PLUGIN_LOADED = /^(commands|agents|skills|hooks|scripts|bin|\.claude-plugi
 export function adjustForPlugin(f: Finding, loaded: string[] = []): Finding {
   if (loaded.some((p) => under(f.file, p))) return f;
   if (/^(tests?|__tests__|spec|docs?|examples?|\.github)\//.test(f.file)) return capFinding(f, "tests or docs");
-  if (/\.(md|mdx|markdown|txt)$/i.test(f.file) && !PLUGIN_LOADED.test(f.file)) return capFinding(f, "documentation");
+  if (isDocFile(f.file) && !PLUGIN_LOADED.test(f.file)) return capFinding(f, "documentation");
   return f;
 }
 
@@ -285,7 +284,7 @@ export async function vetPlugin(ref: SkillRef, opts: { refresh?: boolean } = {})
 
   const name = sanitize(a.name ?? (ref.path?.split("/").pop() || ref.repo), 80);
   const description = sanitize(a.description ?? "", 1200);
-  const codeFiles = fetched.files.filter((f) => f.executable || CODE_EXT.test(f.path));
+  const codeFiles = fetched.files.filter((f) => f.executable || isCodeFile(f.path, "plugin"));
   const [llm, provenance] = await Promise.all([
     llmReview({ kind: "plugin", name, description, files: fetched.files }),
     repoProvenance(ref.owner, ref.repo),

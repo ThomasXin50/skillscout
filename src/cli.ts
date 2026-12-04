@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { parseFrontmatter, hashFiles, LIMITS } from "./fetchSkill.js";
+import { isCodeFile } from "./fileKind.js";
 import { readLock } from "./install.js";
 import { mcpConfigFile } from "./mcpConfig.js";
 import { CLIENTS, type Client } from "./paths.js";
@@ -11,9 +12,8 @@ import { llmReview } from "./scan/llm.js";
 import { scanFiles } from "./scan/rules.js";
 import { decide } from "./verdict.js";
 import { unpinnedPackage } from "./vetPlugin.js";
+import { walkFiles } from "./walk.js";
 import type { Finding, LlmReview, LockEntry, RiskLevel, Verdict } from "./types.js";
-
-const CODE_EXT = /\.(sh|bash|zsh|fish|py|js|mjs|cjs|ts|rb|pl|php|ps1|bat|cmd|go|rs|lua)$/i;
 
 interface AuditResult {
   kind: "skill" | "mcp";
@@ -157,25 +157,21 @@ async function readSkillFiles(dir: string) {
   const files: { path: string; content: Buffer; executable: boolean }[] = [];
   const skipped: { path: string; reason: string }[] = [];
   let total = 0;
-  async function walk(d: string) {
-    for (const e of await readdir(d, { withFileTypes: true })) {
-      const full = join(d, e.name);
-      const rel = relative(dir, full);
-      if (e.isSymbolicLink()) skipped.push({ path: rel, reason: "symlink" });
-      else if (e.isDirectory()) await walk(full);
-      else if (e.isFile()) {
-        const st = await lstat(full);
-        if (files.length >= LIMITS.maxFiles) skipped.push({ path: rel, reason: "file count limit" });
-        else if (st.size > LIMITS.maxFileBytes) skipped.push({ path: rel, reason: "file too large" });
-        else if (total + st.size > LIMITS.maxTotalBytes) skipped.push({ path: rel, reason: "total size limit" });
-        else {
-          total += st.size;
-          files.push({ path: rel, content: await readFile(full), executable: (st.mode & 0o111) !== 0 });
-        }
-      }
+  for await (const e of walkFiles(dir, { symlinks: true })) {
+    const rel = relative(dir, e.path);
+    if (e.symlink) {
+      skipped.push({ path: rel, reason: "symlink" });
+      continue;
+    }
+    const st = await lstat(e.path);
+    if (files.length >= LIMITS.maxFiles) skipped.push({ path: rel, reason: "file count limit" });
+    else if (st.size > LIMITS.maxFileBytes) skipped.push({ path: rel, reason: "file too large" });
+    else if (total + st.size > LIMITS.maxTotalBytes) skipped.push({ path: rel, reason: "total size limit" });
+    else {
+      total += st.size;
+      files.push({ path: rel, content: await readFile(e.path), executable: (st.mode & 0o111) !== 0 });
     }
   }
-  await walk(dir);
   return { files, skipped };
 }
 
@@ -193,7 +189,7 @@ async function auditSkill(dir: string, useLlm: boolean): Promise<AuditResult> {
   const name = sanitize(fm.name ?? dir.split("/").pop(), 100);
   const findings = scanFiles(files);
   for (const s of skipped) findings.push({ rule: "not-scanned", severity: "medium", file: s.path, message: `Not scanned: ${s.reason}` });
-  const codeFiles = files.filter((f) => f.executable || CODE_EXT.test(f.path)).map((f) => f.path);
+  const codeFiles = files.filter((f) => f.executable || isCodeFile(f.path, "skill")).map((f) => f.path);
   const llm: LlmReview = useLlm
     ? await llmReview({ kind: "skill", name, description: sanitize(fm.description, 1200), files })
     : { status: "skipped", reason: "Model review not requested (--llm)." };
