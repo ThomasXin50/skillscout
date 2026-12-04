@@ -366,7 +366,7 @@ describe("performance", () => {
       const { user, system } = process.cpuUsage(t0);
       expect((user + system) / 1000, c.slice(0, 20)).toBeLessThan(3000);
     }
-  });
+  }, 60_000); // heavy; its own assertions check speed, so a busy machine only needs more wall time
 });
 
 describe("eval follow-ups", () => {
