@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { gunzipSync, inflateRawSync } from "node:zlib";
 import semver from "semver";
 import { getBytes, getJson } from "./http.js";
@@ -16,12 +17,24 @@ export interface NpmVersionInfo {
   bin?: Record<string, string> | string;
   dependencies?: Record<string, string>;
   optionalDependencies?: Record<string, string>;
+  peerDependencies?: Record<string, string>;
+  peerDependenciesMeta?: Record<string, { optional?: boolean }>;
+  /** Set by npm when the package has a binding.gyp at its root. */
+  gypfile?: boolean;
   dist: { tarball: string; integrity?: string; unpackedSize?: number; attestations?: unknown };
   _npmUser?: { name: string };
   maintainers?: { name: string }[];
 }
 
-export async function npmVersion(pkg: string, version?: string): Promise<{ info: NpmVersionInfo; publishedAt?: string; latest?: string }> {
+/** What the versions published before the vetted one say about who publishes the package, and how. */
+export interface NpmHistory {
+  /** The version published just before this one, and who published it. */
+  previous?: { version: string; publisher?: string };
+  /** The most recent earlier version that was published with provenance. */
+  lastWithProvenance?: string;
+}
+
+export async function npmVersion(pkg: string, version?: string): Promise<{ info: NpmVersionInfo; publishedAt?: string; latest?: string; history: NpmHistory }> {
   const enc = pkg.startsWith("@") ? "@" + encodeURIComponent(pkg.slice(1)) : encodeURIComponent(pkg);
   const doc = await getJson<{
     "dist-tags": Record<string, string>;
@@ -31,7 +44,16 @@ export async function npmVersion(pkg: string, version?: string): Promise<{ info:
   const v = version ?? doc["dist-tags"].latest;
   const info = v ? doc.versions[v] : undefined;
   if (!info) throw new Error(`npm package ${pkg}@${version ?? "latest"} not found`);
-  return { info, publishedAt: doc.time?.[info.version], latest: doc["dist-tags"].latest };
+  // By publish time, not version order: a backport to an old line still follows the newest release.
+  const at = (x: string) => Date.parse(doc.time?.[x] ?? "");
+  const earlier = Object.keys(doc.versions)
+    .filter((x) => at(x) < at(info.version))
+    .sort((a, b) => at(b) - at(a));
+  const history: NpmHistory = {
+    previous: earlier[0] ? { version: earlier[0], publisher: doc.versions[earlier[0]]?._npmUser?.name } : undefined,
+    lastWithProvenance: earlier.find((x) => doc.versions[x]?.dist?.attestations),
+  };
+  return { info, publishedAt: doc.time?.[info.version], latest: doc["dist-tags"].latest, history };
 }
 
 export async function npmWeeklyDownloads(pkg: string): Promise<number | undefined> {
@@ -50,9 +72,9 @@ export interface TarFile {
 }
 
 /** Download an npm tarball and return its regular files (bounded). */
-export async function npmTarballFiles(url: string, maxBytes = 8_000_000): Promise<{ files: TarFile[]; skipped: { path: string; reason: string }[] }> {
+export async function npmTarballFiles(url: string, maxBytes = 8_000_000): Promise<{ files: TarFile[]; skipped: { path: string; reason: string }[]; sha256: string }> {
   const gz = await getBytes(url, {}, maxBytes, 30000);
-  return readTar(gunzipSync(gz, { maxOutputLength: 50_000_000 }));
+  return { ...readTar(gunzipSync(gz, { maxOutputLength: 50_000_000 })), sha256: createHash("sha256").update(gz).digest("hex") };
 }
 
 /** Minimal ustar/pax reader. Only regular files are returned; links and devices are reported. */
@@ -119,8 +141,15 @@ export function readTar(
 
 export interface PypiInfo {
   version: string;
-  /** Distribution file to scan: sdist preferred, else a wheel. */
-  dist?: { url: string; kind: "sdist" | "wheel"; size: number };
+  /**
+   * Distribution file to scan: the pure-Python wheel (py3-none-any) when there is one,
+   * since that is the file pip and uv install; else the sdist; else any wheel.
+   */
+  dist?: { url: string; kind: "sdist" | "wheel"; size: number; sha256?: string };
+  /** The release has wheels but none is pure Python: what gets installed depends on the machine and is not the file scanned. */
+  platformWheels?: boolean;
+  /** Raw Requires-Dist lines of the release. */
+  requiresDist?: string[];
   publishedAt?: string;
   homePage?: string;
   projectUrls?: Record<string, string>;
@@ -132,15 +161,18 @@ export async function pypiVersion(pkg: string, version?: string): Promise<PypiIn
     ? `https://pypi.org/pypi/${encodeURIComponent(pkg)}/${encodeURIComponent(version)}/json`
     : `https://pypi.org/pypi/${encodeURIComponent(pkg)}/json`;
   const d = await getJson<{
-    info: { version: string; home_page?: string; project_urls?: Record<string, string>; yanked?: boolean };
-    urls: { upload_time_iso_8601?: string; packagetype: string; url: string; size: number; filename: string }[];
+    info: { version: string; home_page?: string; project_urls?: Record<string, string>; yanked?: boolean; requires_dist?: string[] | null };
+    urls: { upload_time_iso_8601?: string; packagetype: string; url: string; size: number; filename: string; digests?: { sha256?: string } }[];
   }>(url);
   const sdist = d.urls.find((u) => u.packagetype === "sdist" && /\.tar\.gz$/.test(u.filename));
-  const wheel = d.urls.find((u) => u.packagetype === "bdist_wheel" && /-none-any\.whl$/.test(u.filename)) ?? d.urls.find((u) => u.packagetype === "bdist_wheel");
-  const pick = sdist ? { url: sdist.url, kind: "sdist" as const, size: sdist.size } : wheel ? { url: wheel.url, kind: "wheel" as const, size: wheel.size } : undefined;
+  const wheels = d.urls.filter((u) => u.packagetype === "bdist_wheel");
+  const pure = wheels.find((u) => /-(py2\.py3|py3)-none-any\.whl$/.test(u.filename));
+  const file = pure ?? sdist ?? wheels[0];
   return {
     version: d.info.version,
-    dist: pick,
+    dist: file && { url: file.url, kind: file === sdist ? "sdist" : "wheel", size: file.size, sha256: file.digests?.sha256 },
+    platformWheels: wheels.length > 0 && !pure,
+    requiresDist: d.info.requires_dist ?? undefined,
     publishedAt: d.urls[0]?.upload_time_iso_8601,
     homePage: d.info.home_page,
     projectUrls: d.info.project_urls,
@@ -148,10 +180,27 @@ export async function pypiVersion(pkg: string, version?: string): Promise<PypiIn
   };
 }
 
-/** Download and unpack a PyPI distribution in memory (sdist .tar.gz or wheel .zip). */
-export async function pypiFiles(dist: { url: string; kind: "sdist" | "wheel" }, maxBytes = 8_000_000) {
+/**
+ * Names of the dependencies pip installs with the package itself, from its Requires-Dist lines.
+ * Those that apply only to an extra (`; extra == "dev"`) are left out. Names are normalized as PyPI does.
+ */
+export function pypiDepNames(requiresDist: string[]): string[] {
+  const names = requiresDist
+    .filter((r) => !/;.*\bextra\b/.test(r))
+    .map((r) => /^\s*([A-Za-z0-9][A-Za-z0-9._-]*)/.exec(r)?.[1]?.toLowerCase().replace(/[-_.]+/g, "-"))
+    .filter((n): n is string => !!n);
+  return [...new Set(names)];
+}
+
+/**
+ * Download and unpack a PyPI distribution in memory (sdist .tar.gz or wheel .zip).
+ * The bytes must match the sha256 PyPI publishes for the file, or nothing is unpacked.
+ */
+export async function pypiFiles(dist: { url: string; kind: "sdist" | "wheel"; sha256?: string }, maxBytes = 8_000_000) {
   if (!dist.url.startsWith("https://files.pythonhosted.org/")) throw new Error("Unexpected PyPI download host");
+  if (!dist.sha256) throw new Error("PyPI lists no sha256 for the file");
   const buf = await getBytes(dist.url, {}, maxBytes, 30000);
+  if (createHash("sha256").update(buf).digest("hex") !== dist.sha256.toLowerCase()) throw new Error("the downloaded file does not match the sha256 PyPI publishes for it");
   return dist.kind === "sdist" ? readTar(gunzipSync(buf, { maxOutputLength: 50_000_000 }), undefined, true) : readZip(buf);
 }
 
