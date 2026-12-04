@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { gunzipSync, inflateRawSync } from "node:zlib";
 import semver from "semver";
 import { getBytes, getJson } from "./http.js";
@@ -21,7 +21,7 @@ export interface NpmVersionInfo {
   peerDependenciesMeta?: Record<string, { optional?: boolean }>;
   /** Set by npm when the package has a binding.gyp at its root. */
   gypfile?: boolean;
-  dist: { tarball: string; integrity?: string; unpackedSize?: number; attestations?: unknown };
+  dist: { tarball: string; integrity?: string; shasum?: string; unpackedSize?: number; attestations?: unknown };
   _npmUser?: { name: string };
   maintainers?: { name: string }[];
 }
@@ -74,9 +74,60 @@ export interface TarFile {
   executable: boolean;
 }
 
-/** Download an npm tarball and return its regular files (bounded). */
-export async function npmTarballFiles(url: string, maxBytes = 8_000_000): Promise<{ files: TarFile[]; skipped: { path: string; reason: string }[]; sha256: string }> {
+/** Hashes an npm integrity string may use, strongest first, with their digest sizes in bytes. */
+const SRI_ALGORITHMS: [name: string, bytes: number][] = [
+  ["sha512", 64],
+  ["sha384", 48],
+  ["sha256", 32],
+  ["sha1", 20],
+];
+
+/**
+ * The digests to check a tarball against, from the registry's `dist`: those of the strongest
+ * hash in `integrity` (an SRI string: space-separated `<alg>-<base64>[?options]` entries),
+ * else the sha1 hex `shasum` that old packages have instead. A value that is present but
+ * unreadable is an error, never a reason to fall back to a weaker hash or to no check.
+ */
+export function npmExpectedDigests(dist: { integrity?: unknown; shasum?: unknown }): { algorithm: string; digests: Buffer[] } {
+  if (dist.integrity !== undefined && dist.integrity !== null) {
+    if (typeof dist.integrity !== "string" || !dist.integrity.trim()) throw new Error("the npm registry's integrity value for the tarball is malformed");
+    const byAlgorithm = new Map<string, Buffer[]>();
+    for (const entry of dist.integrity.trim().split(/\s+/)) {
+      const m = /^([a-z0-9]+)-([A-Za-z0-9+/]+={0,2})(\?[\x21-\x7e]*)?$/.exec(entry);
+      if (!m) throw new Error("the npm registry's integrity value for the tarball is malformed");
+      const size = SRI_ALGORITHMS.find(([name]) => name === m[1])?.[1];
+      if (size === undefined) continue; // a hash this tool does not know: left to the entries it does
+      const digest = Buffer.from(m[2]!, "base64");
+      // Exact size and canonical base64, so nothing but the full digest is ever compared.
+      if (digest.length !== size || digest.toString("base64") !== m[2]) throw new Error(`the npm registry's ${m[1]} integrity value for the tarball is malformed`);
+      byAlgorithm.set(m[1]!, [...(byAlgorithm.get(m[1]!) ?? []), digest]);
+    }
+    const algorithm = SRI_ALGORITHMS.find(([name]) => byAlgorithm.has(name))?.[0];
+    if (!algorithm) throw new Error("the npm registry's integrity value for the tarball uses no supported hash");
+    return { algorithm, digests: byAlgorithm.get(algorithm)! };
+  }
+  if (dist.shasum !== undefined && dist.shasum !== null) {
+    if (typeof dist.shasum !== "string" || !/^[0-9a-f]{40}$/i.test(dist.shasum)) throw new Error("the npm registry's shasum for the tarball is malformed");
+    return { algorithm: "sha1", digests: [Buffer.from(dist.shasum, "hex")] };
+  }
+  throw new Error("the npm registry lists no integrity hash or shasum for the tarball");
+}
+
+/**
+ * Download an npm tarball and return its regular files (bounded).
+ * The bytes must match the hash the registry publishes for the version (`dist` of its manifest), or nothing is unpacked.
+ */
+export async function npmTarballFiles(
+  url: string,
+  dist: { integrity?: string; shasum?: string },
+  maxBytes = 8_000_000,
+): Promise<{ files: TarFile[]; skipped: { path: string; reason: string }[]; sha256: string }> {
+  const { algorithm, digests } = npmExpectedDigests(dist); // before the download: without a hash to check against, nothing is fetched
   const gz = await getBytes(url, {}, maxBytes, 30000);
+  const actual = createHash(algorithm).update(gz).digest();
+  if (!digests.some((d) => d.length === actual.length && timingSafeEqual(d, actual))) {
+    throw new Error(`the downloaded npm tarball does not match the ${algorithm} the npm registry publishes for it; nothing was unpacked or scanned`);
+  }
   return { ...readTar(gunzipSync(gz, { maxOutputLength: 50_000_000 })), sha256: createHash("sha256").update(gz).digest("hex") };
 }
 
