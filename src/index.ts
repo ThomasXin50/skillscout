@@ -403,7 +403,7 @@ server.registerTool(
   {
     title: "Check installed items for updates",
     description:
-      "For everything in skillscout.lock.json: detects local modification, compares with upstream, and re-vets new versions. Never upgrades automatically.",
+      "For everything in skillscout.lock.json: detects local modification (installed skills, and the pinned copy of plugins), compares with upstream, and re-vets only what actually changed upstream. A re-vetted item carries pinnedVerdict (the verdict recorded at install) next to newVerdict, so say when it moved, e.g. was allow, now review. Never upgrades automatically.",
     inputSchema: { scope, client, project_dir: projectDir },
     annotations: { readOnlyHint: true, openWorldHint: true },
   },

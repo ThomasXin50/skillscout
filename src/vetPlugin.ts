@@ -17,7 +17,37 @@ import type { Finding, SkillFile, SkillRef, VetResult } from "./types.js";
  */
 
 const CODE_EXT = /\.(sh|bash|zsh|py|js|mjs|cjs|ts|rb|pl|php|ps1|bat|cmd)$/i;
-const PKG_RUNNERS = /^(npx|bunx|pnpx|uvx|pipx)$/;
+
+/** Tools that download a package and run it, and those that do so through a subcommand. */
+const PKG_RUNNERS = new Set(["npx", "bunx", "pnpx", "uvx"]);
+const PKG_SUBCOMMANDS: Record<string, string> = { pnpm: "dlx", yarn: "dlx", bun: "x", npm: "exec", pipx: "run" };
+
+/**
+ * The package a server command downloads and runs without a pinned version, if any.
+ * The runner is found wherever it sits in the command line and however it is spelled
+ * (/usr/bin/npx, npx.cmd, `cmd /c npx`, `sh -c "npx ..."`, `pnpm dlx`).
+ * Not handled: a flag that takes a separate value before the package (`uvx --python 3.12 pkg`
+ * reports "3.12"), and runners started some other way (a script, `uv tool run`).
+ */
+export function unpinnedPackage(command: unknown, args: unknown[] = []): string | undefined {
+  const words = [command, ...args]
+    .filter((x): x is string => typeof x === "string")
+    .flatMap((s) => s.split(/\s+/))
+    .map((w) => w.replace(/^["']+|["']+$/g, ""))
+    .filter(Boolean);
+  for (let i = 0; i < words.length; i++) {
+    const tool = words[i]!.replace(/^.*[\\/]/, "").replace(/\.(cmd|exe|bat|ps1)$/i, "").toLowerCase();
+    let rest = words.slice(i + 1);
+    const sub = Object.hasOwn(PKG_SUBCOMMANDS, tool) ? PKG_SUBCOMMANDS[tool] : undefined;
+    if (sub) {
+      if (rest.find((w) => !w.startsWith("-")) !== sub) continue;
+      rest = rest.slice(rest.indexOf(sub) + 1);
+    } else if (!PKG_RUNNERS.has(tool)) continue;
+    const pkg = rest.find((w) => !w.startsWith("-"));
+    return pkg && !/@\d|==\d|@sha|:\d/.test(pkg.replace(/^@[^/]+\//, "")) ? pkg : undefined;
+  }
+  return undefined;
+}
 
 export function parsePluginRef(input: string): SkillRef {
   const body = input.trim();
@@ -172,13 +202,13 @@ export function analyzePlugin(files: SkillFile[]): { findings: Finding[]; review
         const label = `${kind} server "${sanitize(name, 40)}"`;
         const args = Array.isArray(cfg.args) ? cfg.args.map(String) : [];
         names.push(kind === "MCP" ? name : `${name} (LSP)`);
-        serverText.push(JSON.stringify(cfg));
+        // A working directory acts like a `cd`: the command can then name files in it without their path.
+        const cwd = (cfg as { cwd?: unknown }).cwd;
+        serverText.push(JSON.stringify(cfg) + (typeof cwd === "string" ? `\ncd "${cwd}"` : ""));
         if (kind === "LSP") findings.push({ rule: "plugin-lsp-server", severity: "low", file, message: `Starts ${label} automatically when a matching file is opened`, excerpt: sanitize([cfg.command, ...args].join(" "), 120) });
-        if (PKG_RUNNERS.test(String(cfg.command))) {
-          const pkgArg = args.find((a) => !a.startsWith("-"));
-          if (pkgArg && !/@\d|==\d|@sha|:\d/.test(pkgArg.replace(/^@[^/]+\//, ""))) {
-            findings.push({ rule: `unpinned-${kind.toLowerCase()}-package`, severity: "medium", file, message: `${label} runs an unpinned package; it can change after vetting`, excerpt: sanitize(pkgArg, 80) });
-          }
+        const pkgArg = unpinnedPackage(cfg.command, args);
+        if (pkgArg) {
+          findings.push({ rule: `unpinned-${kind.toLowerCase()}-package`, severity: "medium", file, message: `${label} runs an unpinned package; it can change after vetting`, excerpt: sanitize(pkgArg, 80) });
         }
         if (cfg.url) reviewReasons.push(`Bundles remote ${label} (${sanitize(cfg.url, 80)}), not vetted here; vet it with vet_mcp_server if it is in the registry.`);
       }
@@ -188,14 +218,19 @@ export function analyzePlugin(files: SkillFile[]): { findings: Finding[]; review
   if (manifest?.dependencies) reviewReasons.push("Plugin declares dependencies on other plugins, which are installed automatically and are not vetted here.");
 
   // Files that hooks and servers mention, and files those mention in turn, are run rather than read as docs.
-  const texts = [...hooks.map((h) => h.command), ...serverText];
+  // A file counts as mentioned by its path from the plugin root, or by its path from a directory the text
+  // `cd`s into (`cd "${CLAUDE_PLUGIN_ROOT}/docs" && sh run.sh`) or, for a file's own text, from its own directory.
+  // Still missed: directories or names worked out at run time (variables, $(...), globs, string building).
+  const texts = [...hooks.map((h) => h.command), ...serverText].map((text) => ({ text, dirs: cdDirs(text) }));
   const rest = new Set(files);
   for (let i = 0; i < texts.length; i++) {
+    const { text, dirs } = texts[i]!;
     for (const f of rest) {
-      if (!texts[i]!.includes(f.path)) continue;
+      if (!text.includes(f.path) && !dirs.some((d) => under(f.path, d) && mentions(text, d ? f.path.slice(d.length + 1) : f.path))) continue;
       rest.delete(f);
       loaded.push(f.path);
-      texts.push(f.content.toString("utf8"));
+      const own = f.content.toString("utf8");
+      texts.push({ text: own, dirs: [posix.dirname(f.path).replace(/^\.$/, ""), ...cdDirs(own)] });
     }
   }
 
@@ -208,6 +243,21 @@ export function analyzePlugin(files: SkillFile[]): { findings: Finding[]; review
     mcpServers: names,
     loaded,
   };
+}
+
+/** Directories inside the plugin that a command line changes into, relative to the plugin root ("" is the root). */
+function cdDirs(text: string): string[] {
+  return [...text.matchAll(/\b(?:cd|pushd)\s+(?:--\s+)?("[^"\n]*"|'[^'\n]*'|[^\s;&|)]+)/g)]
+    .map((m) => m[1]!.replace(/^["']|["']$/g, "").replace(/^\$\{?CLAUDE_PLUGIN_ROOT\}?\/?/, ""))
+    .filter((d) => !/^\/|\$|`|^~/.test(d))
+    .map((d) => posix.normalize(d || ".").replace(/^\.\/?$|\/$/g, ""))
+    .filter((d) => !d.startsWith(".."));
+}
+
+/** Whether `text` names `rel` as a whole path: `sh run.sh`, `./run.sh`, "run.sh", but not `rerun.sh`. */
+function mentions(text: string, rel: string): boolean {
+  if (!text.includes(rel)) return false;
+  return new RegExp(`(^|[\\s"'=(/])${rel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}($|[\\s"';&|)])`).test(text);
 }
 
 /** Parts of a plugin Claude Code loads or runs; findings elsewhere are capped. */
