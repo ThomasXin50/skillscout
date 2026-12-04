@@ -1,12 +1,12 @@
 import { join } from "node:path";
-import { hashInstalledDir, readLock } from "./install.js";
+import { hashInstalledDir, marketplaceDir, readLock } from "./install.js";
 import { skillsDir, type Client, type Scope } from "./paths.js";
 import { getMcpServer } from "./sources/mcpRegistry.js";
 import { resolveCommit } from "./sources/github.js";
 import { vetMcp } from "./vetMcp.js";
 import { vetSkill } from "./vetSkill.js";
 import { fetchSkill } from "./fetchSkill.js";
-import { vetPlugin } from "./vetPlugin.js";
+import { fetchPlugin, vetPlugin } from "./vetPlugin.js";
 import type { Kind, Verdict } from "./types.js";
 
 export interface UpdateReport {
@@ -15,6 +15,8 @@ export interface UpdateReport {
   pinned: string;
   latest?: string;
   status: "up-to-date" | "update-available" | "changed-upstream" | "unverified" | "modified-locally" | "missing" | "error";
+  /** The verdict recorded at install, given wherever newVerdict is, so the two can be compared. */
+  pinnedVerdict?: Verdict;
   newVerdict?: Verdict;
   newReasons?: string[];
   changedFiles?: { added: string[]; removed: string[]; changed: string[] };
@@ -25,6 +27,9 @@ export interface UpdateReport {
  * Compare each locked entry with upstream. Updates are re-vetted but never
  * applied automatically: a skill or server that was safe can turn hostile
  * in a later version, so every upgrade goes through the same gate.
+ * Vetting can cost a model call, so it runs only once upstream is known to
+ * differ: a new commit whose files for this item changed, a new package
+ * version, or (remote servers, which have no version) on every check.
  */
 export async function checkUpdates(projectDir: string, scope: Scope, client: Client = "claude"): Promise<UpdateReport[]> {
   const lock = await readLock(scope, projectDir, client);
@@ -33,24 +38,39 @@ export async function checkUpdates(projectDir: string, scope: Scope, client: Cli
   for (const [key, e] of Object.entries(lock.entries)) {
     try {
       if (e.kind === "plugin") {
+        // Claude Code loads the plugin from the pinned copy in the local marketplace, so that is what must still match.
+        const dir = join(marketplaceDir(), "plugins", key.slice("plugin:".length));
+        const local = await hashInstalledDir(dir).catch(() => undefined);
+        if (!local) {
+          out.push({ key, kind: "plugin", pinned: e.sha, status: "missing", detail: `${dir} not found` });
+          continue;
+        }
+        if (local !== e.contentHash) {
+          out.push({ key, kind: "plugin", pinned: e.sha, status: "modified-locally", detail: `The pinned copy in ${dir} differs from what was vetted. Re-install or re-vet.` });
+          continue;
+        }
         const [owner, repo] = e.source.split("/") as [string, string];
         const head = await resolveCommit(owner, repo);
         if (head === e.sha) {
           out.push({ key, kind: "plugin", pinned: e.sha, latest: head, status: "up-to-date" });
           continue;
         }
-        const v = await vetPlugin({ owner, repo, skill: e.path.split("/").pop() || repo, path: e.path, ref: head });
+        const ref = { owner, repo, skill: e.path.split("/").pop() || repo, path: e.path, ref: head };
+        if ((await fetchPlugin(ref)).contentHash === e.contentHash) {
+          out.push({ key, kind: "plugin", pinned: e.sha, latest: head, status: "up-to-date", detail: "Repo changed but this plugin's files did not." });
+          continue;
+        }
+        const v = await vetPlugin(ref);
         out.push({
           key,
           kind: "plugin",
           pinned: e.sha,
           latest: head,
-          status: v.contentHash === e.contentHash ? "up-to-date" : "update-available",
-          ...(v.contentHash === e.contentHash ? { detail: "Repo changed but this plugin's files did not." } : {
-            newVerdict: v.verdict,
-            newReasons: v.reasons,
-            detail: `To upgrade: install_plugin with ref "${e.source}:${e.path}" and sha "${head}".`,
-          }),
+          status: "update-available",
+          pinnedVerdict: e.verdict,
+          newVerdict: v.verdict,
+          newReasons: v.reasons,
+          detail: `To upgrade: install_plugin with ref "${e.source}:${e.path}" and sha "${head}".`,
         });
         continue;
       }
@@ -74,13 +94,13 @@ export async function checkUpdates(projectDir: string, scope: Scope, client: Cli
         }
         // Same id shape install_skill derives from "owner/repo:path", so the vet cache lines up.
         const ref = { owner, repo, skill: e.path.split("/").pop() || repo, path: e.path, ref: head };
-        const { result } = await vetSkill(ref);
-        if (result.contentHash === e.contentHash) {
+        const fetched = await fetchSkill(ref);
+        if (fetched.contentHash === e.contentHash) {
           out.push({ key, kind: "skill", pinned: e.sha, latest: head, status: "up-to-date", detail: "Repo changed but this skill's files did not." });
           continue;
         }
+        const { result } = await vetSkill(ref);
         const oldFiles = await localFileHashes(dir);
-        const fetched = await fetchSkill(ref);
         const newFiles = new Map(fetched.files.map((f) => [f.path, f.content.toString("base64")]));
         out.push({
           key,
@@ -88,6 +108,7 @@ export async function checkUpdates(projectDir: string, scope: Scope, client: Cli
           pinned: e.sha,
           latest: head,
           status: "update-available",
+          pinnedVerdict: e.verdict,
           newVerdict: result.verdict,
           newReasons: result.reasons,
           changedFiles: diff(oldFiles, newFiles),
@@ -115,6 +136,7 @@ export async function checkUpdates(projectDir: string, scope: Scope, client: Cli
               pinned: e.sha,
               latest: e.sha,
               status: "changed-upstream",
+              pinnedVerdict: e.verdict,
               newVerdict: v.verdict,
               newReasons: v.reasons,
               detail: "The remote server's tools or descriptions changed since install, with no version bump. Re-vetted; review before continuing to use it.",
@@ -128,6 +150,7 @@ export async function checkUpdates(projectDir: string, scope: Scope, client: Cli
           pinned: e.sha,
           latest: v.sha,
           status: "update-available",
+          pinnedVerdict: e.verdict,
           newVerdict: v.verdict,
           newReasons: v.reasons,
           detail: `To upgrade: install_mcp_server with name "${e.source}" and version "${v.sha}".`,
