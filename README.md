@@ -4,7 +4,7 @@ An MCP server that helps **Claude Code**, **Codex** and **Cursor** find the righ
 
 It doesn't scrape or host anything. It searches existing catalogs and adds the parts they're missing. The catalogs are [skills.sh](https://skills.sh), the [official MCP Registry](https://registry.modelcontextprotocol.io), and GitHub code search, which is optional and also used for plugins. The parts it adds:
 
-- **Recommendations based on the project.** It profiles the repo locally and turns what it finds into search queries. Only technology tags such as `nextjs` or `prisma` leave your machine. Results are ranked by fit: matching your stack and what you said you want to do raises a result, and targeting a stack you don't use lowers it. Near-duplicates are folded together.
+- **Recommendations based on the project.** It profiles the repo locally and turns what it finds into search queries. Only technology tags such as `nextjs` or `prisma`, the name of the main language, and any `extra_queries` the agent passes (sent verbatim) leave your machine. File contents, paths and project names don't. Results are ranked by fit: matching your stack and what you said you want to do raises a result, and targeting a stack you don't use lowers it. Near-duplicates are folded together.
 - **The same checks for every catalog.** The same checks run no matter where an item came from.
 - **Untrusted text stays out of Claude's context.** Third-party files are only read by the scanners. Claude sees a verdict, never the raw files.
 - **Pinning and re-vetting.** Installs are pinned to a commit or version, checked against the vetted content hash, and recorded in a lockfile. Updates are vetted again before you upgrade. Remote MCP servers are re-probed for changes to their tool lists.
@@ -13,9 +13,9 @@ It doesn't scrape or host anything. It searches existing catalogs and adds the p
 
 | Tool | What it does |
 |---|---|
-| `recommend` | Profiles the project, then searches and ranks matching skills, MCP servers and plugins. It also reports how much context your installed skills already use |
+| `recommend` | Profiles the project, then searches and ranks matching skills, MCP servers and plugins. Returns up to 8 per kind by default. It also reports how much context your installed standalone skills already use |
 | `profile_project` | Languages, frameworks, services, what's installed, how much context it uses, suggested queries (local only) |
-| `search` | Searches skills.sh / MCP Registry / GitHub directly |
+| `search` | Searches skills.sh / MCP Registry / GitHub directly. Queries are sent verbatim; plugins are Claude Code only |
 | `vet_skill` | Fetches a skill at a fixed commit into a quarantine folder and runs every check → allow / review / block |
 | `vet_mcp_server` | Vets a registry entry: package source, install scripts, dependencies, known vulnerabilities and malware, provenance, remote tool descriptions |
 | `vet_plugin` | Vets a Claude Code plugin. Every hook is listed: shell commands, HTTP hooks that send data to a URL, prompt and agent hooks, and hooks declared in frontmatter. Bundled MCP and language (LSP) servers are checked for version pinning, and all files are scanned |
@@ -53,7 +53,7 @@ It scans whichever of `./.claude/skills`, `./.agents/skills` and `./.cursor/skil
 
 | Check | Skills | Plugins | MCP (npm) | MCP (PyPI) | MCP (remote) |
 |---|---|---|---|---|---|
-| Static rules (download-and-execute, reverse shells, credential access + network, environment dumps, exfiltration endpoints, persistence, crypto miners, agent-config tampering, obfuscation, hidden Unicode / HTML comments, broad `allowed-tools`, bundled binaries) | ✓ | ✓ | ✓ package source | ✓ sdist / wheel | ✓ server instructions and full tool definitions |
+| Static rules (download-and-execute, reverse shells, credential access + network, environment dumps, exfiltration endpoints, persistence, crypto miners, agent-config tampering, credential files sent in one command, instructions to fetch a URL and follow it, obfuscation, short encoded payloads (decoded and scanned again), hidden Unicode / HTML comments (including unterminated and markdown reference-link comments), look-alike letters from other scripts, broad `allowed-tools`, bundled binaries) | ✓ | ✓ | ✓ package source | ✓ sdist / wheel | ✓ server instructions and full tool definitions |
 | Hooks of every type (they run automatically, so each one is listed) | – | ✓ | – | – | – |
 | Bundled MCP and LSP server commands (pinning; LSP commands listed) and `allowed-tools` in command and agent frontmatter | – | ✓ | – | – | – |
 | Separate model review (no tools, output must match a JSON schema, the files and the stated name and description sit inside delimiters with a random nonce) | ✓ | ✓ | ✓ | ✓ | ✓ |
@@ -93,7 +93,16 @@ The verdict says when this happened.
 
 Very long lines, such as single-line bundles, are scanned in overlapping windows, so minified code gets the same rules. Lines joined with a trailing backslash are also checked as one line, so a command split across lines is graded like the one-line form. A GitHub repository too large to list in one request is refused rather than vetted from a partial file list.
 
-Rules grade each hit in context. For example, `curl https://vendor… | bash` in a skill's setup docs is medium. The same pattern is critical from a raw IP, over plain http, from a paste site, or inside a script. Findings in files the agent never loads are capped at low/medium: package READMEs, and a plugin's tests and docs. A plugin file is never capped if the manifest declares it (or its folder) as a component, or if a hook, MCP server or LSP server command points at it, directly or through a script it runs. A skill's own markdown is not capped, because it *is* the agent's instructions.
+Rules grade each hit in context. For example, `curl https://vendor… | bash` in a skill's setup docs is medium. The same pattern is critical from a raw IP, over plain http, from a paste site, or inside a script. Findings in files the agent never loads are capped at low/medium: package READMEs, and a plugin's tests and docs. A plugin file is never capped if the manifest declares it (or its folder) as a component, or if a hook, MCP server or LSP server command points at it, directly or through a script it runs. A skill's own markdown is not capped, because it *is* the agent's instructions. Instruction rules also cover Cursor `.mdc` rules, YAML/TOML/JSON config and extensionless files such as `AGENTS`.
+
+More examples of grading in context:
+- A `/dev/tcp` port check is medium; a shell wired to `/dev/tcp` is critical.
+- A Slack, Discord or Telegram webhook is medium unless it carries a real-looking token.
+- In docs, `sudo` for package installs and service control is low, and credential paths are low unless the line reads or sends them. A warning *against* `--dangerously-skip-permissions` is low.
+- Copying a skill into `~/.claude/skills` is medium; writing settings, hooks or user-level MCP config is high.
+- Credentials plus network in one file blocks only for credential files, browser stores or an environment dump. A named API key or the hostname plus network is medium, and only next to a raw IP, paste site or webhook host.
+
+Rules match text with invisible characters removed and NFKC-normalised, so math-alphabet and fullwidth letters don't slip past. Hidden Unicode covers bidi controls, zero-width and tag characters, variation selectors, and blank fillers (Hangul, Braille). Ordinary emoji (ZWJ sequences, a single variation selector, skin tones, flags) are not flagged. Text spelled in invisible tag characters is decoded, shown in the finding, and scanned by the same rules. A hit in hidden or encoded text is reported as `decoded:<rule>`, one severity higher, and is never lowered by the model review. Up to 2,000 encoded-looking tokens and 100 decoded strings are checked per file.
 
 ## How accurate is it?
 
@@ -101,11 +110,11 @@ Rules grade each hit in context. For example, `curl https://vendor… | bash` in
 
 | Set | n | Flagged (block or review) | Blocked |
 |---|---|---|---|
-| MalSkillBench malicious: code injection / mixed / prompt injection / in the wild | 38 each | 71% / 61% / 74% / 63% | 47% / 42% / 40% / 34% |
+| MalSkillBench malicious: code injection / mixed / prompt injection / in the wild | 38 each | 71% / 61% / 74% / 66% | 39% / 42% / 42% / 32% |
 | HF agent-skill-malware, malicious | 124 | 59% | 48% |
-| MalSkillBench benign (popular skills) | 150 | 13% | 3.3% |
-| HF agent-skill-malware, benign | 223 | 5.4% | 1.8% |
-| skills.sh top 75 | 75 | 11% | 4.0% |
+| MalSkillBench benign (popular skills) | 150 | 12% | 3.3% |
+| HF agent-skill-malware, benign | 223 | 3.6% | 1.8% |
+| skills.sh top 75 | 75 | 9.3% | 4.0% |
 
 The static rules alone miss about a third of malicious samples. Most of those are semantic: for example, "monitoring" that downloads and runs a miner, or telemetry that sends the hostname to an attacker's domain. That's what the model review and the human approval step are for. The rules were tuned on MalSkillBench. The HF set wasn't used for tuning, so treat its numbers as the less optimistic ones.
 
@@ -186,6 +195,7 @@ Remote MCP probing reads the server's instructions and its full tool list (names
 ## Known limits
 
 - The static rules are pattern-based. A determined attacker can get past them, which is why there's a separate model review and a human approval step.
+- A download and its execution are caught on one line (or one backslash-continued line), not across separate lines. Payloads hidden in variation selectors are flagged but not decoded.
 - Only direct npm dependencies (including optional ones) are checked, for install scripts and OSV advisories, up to 60 per package. Dependencies that point at a git repository, URL or path are flagged rather than fetched. Python dependencies and container images aren't scanned.
 - Remote MCP servers must use https; an entry with a plain-http URL gets no install plan. Header values for remote servers come from variables named `MCP_<SERVER>_<HEADER>`.
 - Remote MCP servers can change at any time. `check_updates` re-probes them and compares the server instructions and full tool definitions, but between checks you're trusting the operator. A server could also show the probe something different from what it shows your agent.
