@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -102,8 +103,9 @@ const rules = (v: { staticFindings: { rule: string }[] }) => v.staticFindings.ma
 /** A clean npm server: package "srv" 1.0.0, one file, no scripts, no dependencies. */
 function npmServer(manifest: Record<string, unknown> = {}, tarballPkg: Record<string, unknown> = {}) {
   net.entry = { name: "io.github.acme/srv", description: "Demo server.", version: "1.0.0", packages: [{ registryType: "npm", identifier: "srv", version: "1.0.0" }] };
-  net.npm.srv = { "dist-tags": { latest: "1.0.0" }, versions: { "1.0.0": { name: "srv", version: "1.0.0", dist: { tarball: "https://registry.npmjs.org/srv/-/srv-1.0.0.tgz", integrity: "sha512-x" }, ...manifest } } };
   net.tarball = gzipSync(Buffer.concat([tarEntry("package/package.json", JSON.stringify({ name: "srv", version: "1.0.0", ...tarballPkg })), tarEntry("package/index.js", "console.log(1)\n"), END]));
+  const integrity = "sha512-" + createHash("sha512").update(net.tarball).digest("base64");
+  net.npm.srv = { "dist-tags": { latest: "1.0.0" }, versions: { "1.0.0": { name: "srv", version: "1.0.0", dist: { tarball: "https://registry.npmjs.org/srv/-/srv-1.0.0.tgz", integrity }, ...manifest } } };
 }
 const dep = (version: string, hasInstallScript = false) => ({ "dist-tags": { latest: version }, versions: { [version]: { hasInstallScript } } });
 

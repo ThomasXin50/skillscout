@@ -144,6 +144,9 @@ function npmServer(o: { now?: Record<string, unknown>; before?: Record<string, u
       END,
     ]),
   );
+  // The registry's hash of the tarball, on every version: vetting refuses a tarball that does not match it.
+  const integrity = "sha512-" + createHash("sha512").update(net.bytes[TARBALL]!).digest("base64");
+  for (const v of Object.values((net.npm.srv as { versions: Record<string, { dist: object }> }).versions)) v.dist = { ...v.dist, integrity };
 }
 
 const FILES = "https://files.pythonhosted.org/packages/";

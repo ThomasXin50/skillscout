@@ -107,7 +107,7 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
       findings.push(...osv.findings);
       if (osv.error) reviewReasons.push(osv.error);
 
-      const tar = await npmTarballFiles(info.dist.tarball);
+      const tar = await npmTarballFiles(info.dist.tarball, info.dist);
       reviewId = reviewIdFor(`npm:${pkg.identifier}@${info.version}`, tar.sha256);
       files = tar.files.filter((f) => !isBundledDep(f.path));
       skipped = tar.skipped;
