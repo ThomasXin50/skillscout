@@ -22,10 +22,14 @@ It doesn't scrape or host anything. It searches existing catalogs and adds the p
 | `install_skill` | Installs exactly the vetted content at the vetted commit, into the agent's skills folder. Replaces a skill you edited, or one from a different source, only with `overwrite` |
 | `install_mcp_server` | Writes a version-pinned entry to the agent's MCP config. Secrets are referenced by variable name, never stored |
 | `install_plugin` | Claude Code only. Copies exactly the vetted plugin files into a local `skillscout` marketplace and installs from there, so the plugin can't change after vetting |
-| `uninstall` | Removes something skillscout installed. A skill you edited locally is only removed with `force` |
-| `check_updates` | Detects local edits, finds upstream changes, re-vets them; never upgrades automatically |
+| `uninstall` | Removes something skillscout installed. A skill you edited locally is only removed with `force`. An MCP server you already removed from the config by hand just has its lockfile record cleared |
+| `check_updates` | Detects local edits (skills and pinned plugin copies), finds upstream changes, re-vets only what changed, and shows the verdict recorded at install next to the new one; never upgrades automatically |
 
 The install tools take three approval flags, and each does one thing. `acknowledge_risk` is required to install an item whose verdict is **review**. `force` is required to install a **block** item and does nothing else. `overwrite` replaces a skill you edited locally, a skill from a different source, or a leftover plugin copy, and waives no verdict. The agent is told to set each one only after you've said yes to that item.
+
+If your client supports MCP elicitation, skillscout asks you itself, in a form showing the item, the verdict and the top reasons, whenever one of these approvals is needed. Your answer decides, and a no can't be overridden by a flag. A **block** still needs `force` from the agent first, and then your yes in the form.
+
+A project-scope install is refused when the project folder is your home folder or a filesystem root, which is what you get when the server starts outside a project. Pass `project_dir`, or use user scope.
 
 ### Codex and Cursor
 
@@ -49,23 +53,28 @@ npx skillscout audit [dirs...] [--format text|json|sarif] [--fail-on block|revie
 
 It scans whichever of `./.claude/skills`, `./.agents/skills` and `./.cursor/skills` exist by default; pass directories to scan others (for example `~/.claude/skills`). For each skill it reports whether the skill matches the lockfile, was modified, or isn't managed by skillscout. It exits with code 1 when any skill reaches the `--fail-on` level, which defaults to `block`. With `--fail-on-drift` it also exits with code 1 when a skill recorded in the lockfile was modified since install, or when the lockfile can't be read. Skills the lockfile doesn't know about don't count. Drift is marked in the text output, is the `lock` field in JSON, and is a `lockfile-drift` (or `lockfile-unreadable`) result in SARIF. Use `--format sarif` to upload results to GitHub code scanning.
 
+It also checks the project's MCP servers in `.mcp.json`, `.cursor/mcp.json` and `.codex/config.toml`. A server pinned in the lockfile is `modified` when its command, package version or URL changed, and `missing` when it's gone; both count for `--fail-on-drift`. A server that runs `npx`, `uvx` or similar with an unversioned package gets **review** (`unpinned-mcp-package`). JSON results carry `kind` (`skill` or `mcp`).
+
+Unknown options and directories that don't exist exit with code 2. Symlinked skill folders are reported (**review**) and never followed.
+
 ## What gets checked
 
 | Check | Skills | Plugins | MCP (npm) | MCP (PyPI) | MCP (remote) |
 |---|---|---|---|---|---|
-| Static rules (download-and-execute, reverse shells, credential access + network, environment dumps, exfiltration endpoints, persistence, crypto miners, agent-config tampering, credential files sent in one command, instructions to fetch a URL and follow it, obfuscation, short encoded payloads (decoded and scanned again), hidden Unicode / HTML comments (including unterminated and markdown reference-link comments), look-alike letters from other scripts, broad `allowed-tools`, bundled binaries) | ✓ | ✓ | ✓ package source | ✓ sdist / wheel | ✓ server instructions and full tool definitions |
+| Static rules (download-and-execute, reverse shells, credential access + network, environment dumps, exfiltration endpoints, persistence, crypto miners, agent-config tampering, credential files sent in one command, instructions to fetch a URL and follow it, obfuscation, short encoded payloads (decoded and scanned again), hidden Unicode / HTML comments (including unterminated and markdown reference-link comments), look-alike letters from other scripts, broad `allowed-tools`, bundled binaries) | ✓ | ✓ | ✓ package source | ✓ the pure-Python wheel when there is one (verified against PyPI's sha256), else the sdist | ✓ server instructions and full tool definitions |
 | Hooks of every type (they run automatically, so each one is listed) | – | ✓ | – | – | – |
 | Bundled MCP and LSP server commands (pinning; LSP commands listed) and `allowed-tools` in command and agent frontmatter | – | ✓ | – | – | – |
 | Separate model review (no tools, output must match a JSON schema, the files and the stated name and description sit inside delimiters with a random nonce) | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Known malware and vulnerabilities ([OSV](https://osv.dev), including the OpenSSF malicious-packages feed) | – | – | ✓ package + direct and optional deps | ✓ package | – |
+| Known malware and vulnerabilities ([OSV](https://osv.dev), including the OpenSSF malicious-packages feed) | – | – | ✓ package + direct, optional and peer deps | ✓ package; direct deps checked for malware by name | – |
+| Release history (a publisher who never published the package before, provenance dropped since an earlier version, released under 72 hours ago) | – | – | ✓ | ✓ release age | – |
 | Install config safety (registry values can't put `${VAR}` expansion, extra options or a non-https URL into your MCP config) | – | – | ✓ | ✓ | ✓ |
-| Install-time scripts | template `package.json` | – | ✓ package + direct deps | – | – |
+| Install-time scripts | template `package.json` | – | ✓ package + direct deps, and native builds (`binding.gyp`) | – | – |
 | Partner audits (Gen, Socket, Snyk via skills.sh) | ✓ | – | – | – | – |
 | Provenance (stars, repo age, license, archived, publish date, downloads, registry namespace) | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Pinned install | commit SHA + content hash | commit SHA + content hash | exact version | exact version | URL (can change, so always "review") |
 
 **How the verdict is decided:**
-- **block**: any critical signal, or a high static finding. Known malware is always critical. So is a registry entry that would put an unsafe value into your MCP config: it gets no install plan at all, so it can't be installed even with `force`. An npm dependency fetched from a git repository, URL or path is high. A critical finding from the model review counts even if the model's overall rating was lower.
+- **block**: any critical signal, or a high static finding. Known malware is always critical, including a PyPI dependency that is malicious in every version. So is a registry entry that would put an unsafe value into your MCP config: it gets no install plan at all, so it can't be installed even with `force`. An npm dependency fetched from a git repository, URL or path is high. A critical finding from the model review counts even if the model's overall rating was lower.
 - **review**: a high or medium rating from the model review or partner audits, or code that hasn't had a model review. The model review's rating is its stated risk or its most severe finding, whichever is higher. These also force review:
   - the model review found injected or hidden instructions, at any severity
   - the model review says the item both reads credentials and has network access
@@ -75,6 +84,8 @@ It scans whichever of `./.claude/skills`, `./.agents/skills` and `./.cursor/skil
   - an MCP server asks for a credential your shell may already hold (for example `GITHUB_TOKEN`, `AWS_*`, `ANTHROPIC_*`)
   - the OSV lookup failed, or any known vulnerability in the package or a direct dependency (only OSV malware entries block)
   - a remote server lists more tools than the probe reads (500)
+  - npm: a publisher who never published the package before, provenance dropped since an earlier version, or a native build on install; npm or PyPI: a release less than 72 hours old
+  - PyPI: a download that fails PyPI's sha256, a release with only platform-specific wheels (the scanned file may not be the one installed), or a direct dependency with malicious versions on record
 
   Plugins with hooks always need review, including HTTP, prompt and agent hooks and hooks declared in frontmatter, and so does a plugin whose hooks, MCP or LSP config file is missing or unreadable.
 - **allow**: anything else. "Allow" means nothing raised a flag. It is not proof of safety.
@@ -173,7 +184,7 @@ Environment:
 
 - `ANTHROPIC_API_KEY`: turns on the model review. Without it, items containing code get **review** instead of **allow**. The model is set by `SKILLSCOUT_MODEL` (default `claude-opus-5-5`). Set `SKILLSCOUT_LLM_REVIEW=off` to turn the review off.
 - `GITHUB_TOKEN`, or a logged-in `gh`: higher GitHub rate limits. It is required for plugin search and `include_github` skill search.
-- `SKILLSCOUT_CACHE_DIR`: where quarantine copies and verdicts are kept (default `~/.cache/skillscout`). Skill and plugin verdicts are cached by commit SHA and skillscout version, so vetting something a second time is instant. A cached verdict made without a model review is redone once an API key is set.
+- `SKILLSCOUT_CACHE_DIR`: where quarantine copies and verdicts are kept (default `~/.cache/skillscout`). For MCP packages, the model review is reused for the same package file and skillscout version, while registry and advisory lookups always run again; remote servers are never reused. Skill and plugin verdicts are cached by commit SHA and skillscout version, so vetting something a second time is instant. A cached verdict made without a model review is redone once an API key is set.
 
 ## Files it writes
 
@@ -182,6 +193,7 @@ Environment:
 - `~/.claude.json`: user-scope MCP servers. This goes through `claude mcp add-json` when the CLI is available. Otherwise the file is edited atomically, with a `.skillscout.bak` backup.
 - `~/.claude/skillscout-marketplace/`: pinned copies of installed plugins. They are installed with `claude plugin install <name> --marketplace <that dir>`. There is one copy per plugin, shared by every project and scope: `refs.json` in that folder lists the lockfiles that pin each plugin, a second project can install the same version but not a different one, and uninstalling keeps the copy while another lockfile still pins it.
 - `<project>/.claude/skillscout.lock.json` or `~/.claude/skillscout.lock.json`: the pins. A lockfile that can't be parsed is an error and is never overwritten. An entry has `forced: true` when a blocked item was installed with `force`. Installs run one at a time and every state file is written atomically, so installing several items at once keeps every entry. For project scope, commit the lockfile together with the installed skill folder or MCP config, so teammates get the same pinned content; the install result names the paths.
+- A symlinked config file or lockfile (for example from a dotfiles repo) is followed: the link stays and its target is rewritten. `.skillscout.bak` backups are made only for user-scope config files, next to the link, never for project files.
 - For Codex and Cursor, the equivalent files are listed in the table under [Codex and Cursor](#codex-and-cursor).
 
 ## Network safety
@@ -196,12 +208,13 @@ Remote MCP probing reads the server's instructions and its full tool list (names
 
 - The static rules are pattern-based. A determined attacker can get past them, which is why there's a separate model review and a human approval step.
 - A download and its execution are caught on one line (or one backslash-continued line), not across separate lines. Payloads hidden in variation selectors are flagged but not decoded.
-- Only direct npm dependencies (including optional ones) are checked, for install scripts and OSV advisories, up to 60 per package. Dependencies that point at a git repository, URL or path are flagged rather than fetched. Python dependencies and container images aren't scanned.
+- Only direct npm dependencies (including optional and non-optional peer ones) are checked, for install scripts and OSV advisories, up to 60 per package. Dependencies that point at a git repository, URL or path are flagged rather than fetched. Python direct dependencies are only checked by name against OSV malware listings; their versions, code and other advisories aren't. Platform-specific wheels and container images aren't scanned. npm tarballs are not yet checked against the registry's integrity hash.
 - Remote MCP servers must use https; an entry with a plain-http URL gets no install plan. Header values for remote servers come from variables named `MCP_<SERVER>_<HEADER>`.
 - Remote MCP servers can change at any time. `check_updates` re-probes them and compares the server instructions and full tool definitions, but between checks you're trusting the operator. A server could also show the probe something different from what it shows your agent.
-- A plugin file counts as run by a hook or server only when its path appears in the command, or in a script that command runs. A script reached with `cd` and a bare filename, or through a constructed path, can still be treated as documentation.
+- A plugin file counts as run by a hook or server when its path appears in the command or in a script that command runs, including by bare name from a folder the command `cd`s into, a server's `cwd`, or the script's own folder. Paths built at run time (variables, `$(...)`, globs) are not followed, so such a script can still be treated as documentation.
 - Plugin `dependencies` on other plugins aren't followed. A remote MCP server bundled in a plugin is only reported, not vetted.
 - Plugins are Claude Code only. For Codex and Cursor, `recommend` leaves them out.
+- On Windows, a `claude` CLI installed through npm (a `claude.cmd` shim) isn't found: user-scope MCP installs edit the config file directly and plugin installs fail. Use the native installer.
 - Project-scope plugin installs pin to a copy in *your* home directory. Teammates need to install the plugin themselves.
 
 ## Development
