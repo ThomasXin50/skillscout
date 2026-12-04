@@ -10,6 +10,7 @@ import { hasMcpServer, mcpConfigFile, setMcpServer, writeAtomic } from "./mcpCon
 import { fetchPlugin, parsePluginRef, writePluginFiles } from "./vetPlugin.js";
 import { userClaudeDir } from "./paths.js";
 import { claudeCliHint, execClaude } from "./claudeCli.js";
+import { walkFiles } from "./walk.js";
 
 const MARKETPLACE = "skillscout";
 import type { LockEntry, Lockfile, VetResult } from "./types.js";
@@ -295,14 +296,7 @@ export const installMcp = serial(async (name: string, version: string, o: Instal
 /** Hash the files of an installed skill directory the same way fetchSkill does. */
 export async function hashInstalledDir(dir: string): Promise<string> {
   const files: { path: string; content: Buffer }[] = [];
-  async function walk(d: string, prefix: string) {
-    for (const e of await readdir(d, { withFileTypes: true })) {
-      const rel = prefix ? `${prefix}/${e.name}` : e.name;
-      if (e.isDirectory()) await walk(join(d, e.name), rel);
-      else if (e.isFile()) files.push({ path: rel, content: await readFile(join(d, e.name)) });
-    }
-  }
-  await walk(dir, "");
+  for await (const f of walkFiles(dir)) files.push({ path: f.rel, content: await readFile(f.path) });
   return hashFiles(files);
 }
 

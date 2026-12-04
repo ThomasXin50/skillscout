@@ -11,7 +11,7 @@ type McpDoc = { mcpServers?: Record<string, unknown> };
 type McpConfig = Record<string, unknown>;
 
 /** ~/.claude.json, or $CLAUDE_CONFIG_DIR/.claude.json, where Claude Code keeps user-scope MCP servers. */
-export function userClaudeJson(): string {
+function userClaudeJson(): string {
   return process.env.CLAUDE_CONFIG_DIR ? join(resolve(process.env.CLAUDE_CONFIG_DIR), ".claude.json") : join(homedir(), ".claude.json");
 }
 
@@ -183,7 +183,7 @@ function codexServers(doc: Record<string, unknown>): Record<string, unknown> {
 }
 
 /** Remove the [mcp_servers.<name>] table and its sub-tables, leaving every other line (and comment) as it was. */
-export function removeCodexTable(text: string, name: string): string {
+function removeCodexTable(text: string, name: string): string {
   const header = /^\s*\[\s*mcp_servers\s*\.\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*(\.[^\]]*)?\]\s*(#.*)?$/;
   const out: string[] = [];
   let skipping = false;

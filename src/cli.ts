@@ -158,7 +158,7 @@ async function readSkillFiles(dir: string) {
   const skipped: { path: string; reason: string }[] = [];
   let total = 0;
   for await (const e of walkFiles(dir, { symlinks: true })) {
-    const rel = relative(dir, e.path);
+    const rel = e.rel; // "/" on every platform, as the install-time hash names files
     if (e.symlink) {
       skipped.push({ path: rel, reason: "symlink" });
       continue;
