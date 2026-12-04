@@ -70,8 +70,9 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
         findings.push({ rule: "provenance-dropped", severity: "medium", file: "npm", message: `Version ${sanitize(info.version, 40)} was published without provenance, but ${sanitize(history.lastWithProvenance, 40)} had it` });
       }
       const [publisher, before] = [info._npmUser?.name, history.previous?.publisher];
-      if (publisher && before && publisher !== before) {
-        findings.push({ rule: "publisher-changed", severity: "medium", file: "npm", message: `Published by ${sanitize(publisher, 60)}; the previous version (${sanitize(history.previous!.version, 40)}) was published by ${sanitize(before, 60)}` });
+      // Teams take turns publishing; only someone who never published this package before is news.
+      if (publisher && before && publisher !== before && !history.publishers?.includes(publisher)) {
+        findings.push({ rule: "publisher-changed", severity: "medium", file: "npm", message: `Published by ${sanitize(publisher, 60)}; the previous version (${sanitize(history.previous!.version, 40)}) was published by ${sanitize(before, 60)}, and ${sanitize(publisher, 60)} never published it before` });
       }
       const dl = await npmWeeklyDownloads(pkg.identifier);
       if (dl !== undefined) notes.push(`${dl} npm downloads last week.`);

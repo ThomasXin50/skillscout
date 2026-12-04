@@ -32,6 +32,8 @@ export interface NpmHistory {
   previous?: { version: string; publisher?: string };
   /** The most recent earlier version that was published with provenance. */
   lastWithProvenance?: string;
+  /** Everyone who published an earlier version. */
+  publishers?: string[];
 }
 
 export async function npmVersion(pkg: string, version?: string): Promise<{ info: NpmVersionInfo; publishedAt?: string; latest?: string; history: NpmHistory }> {
@@ -52,6 +54,7 @@ export async function npmVersion(pkg: string, version?: string): Promise<{ info:
   const history: NpmHistory = {
     previous: earlier[0] ? { version: earlier[0], publisher: doc.versions[earlier[0]]?._npmUser?.name } : undefined,
     lastWithProvenance: earlier.find((x) => doc.versions[x]?.dist?.attestations),
+    publishers: [...new Set(earlier.map((x) => doc.versions[x]?._npmUser?.name).filter((n): n is string => !!n))],
   };
   return { info, publishedAt: doc.time?.[info.version], latest: doc["dist-tags"].latest, history };
 }

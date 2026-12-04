@@ -215,8 +215,16 @@ describe("npm publisher, provenance and release age", () => {
   it("flags a publisher that differs from the previous version's", async () => {
     npmServer({ now: { _npmUser: { name: "mallory" } } });
     const v = await vetMcp("io.github.acme/srv");
-    expect(find(v, "publisher-changed")).toMatchObject({ severity: "medium", message: "Published by mallory; the previous version (1.0.0) was published by alice" });
+    expect(find(v, "publisher-changed")).toMatchObject({ severity: "medium", message: "Published by mallory; the previous version (1.0.0) was published by alice, and mallory never published it before" });
     expect(v.verdict).toBe("review");
+  });
+
+  it("does not flag a publisher who released earlier versions (teams take turns)", async () => {
+    npmServer({ now: { _npmUser: { name: "alice" } }, before: { _npmUser: { name: "bob" } } });
+    const doc = net.npm.srv as { versions: Record<string, unknown>; time: Record<string, string> };
+    doc.versions["0.9.0"] = { name: "srv", version: "0.9.0", dist: { tarball: TARBALL, integrity: "sha512-x" }, _npmUser: { name: "alice" } };
+    doc.time["0.9.0"] = daysAgo(300);
+    expect(rules(await vetMcp("io.github.acme/srv"))).not.toContain("publisher-changed");
   });
 
   it("compares with the version published just before, by time rather than version number", async () => {
