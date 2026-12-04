@@ -5,12 +5,12 @@ import { sanitize } from "./sanitize.js";
 
 const RISK_RANK: Record<RiskLevel, number> = { safe: 0, low: 1, unknown: 2, medium: 2, high: 3, critical: 4 };
 
-export function severityToRisk(s: Severity | undefined): RiskLevel {
+function severityToRisk(s: Severity | undefined): RiskLevel {
   if (!s || s === "info") return "safe";
   return s;
 }
 
-export function normalizePartnerRisk(a: PartnerAudit): RiskLevel {
+function normalizePartnerRisk(a: PartnerAudit): RiskLevel {
   const r = (a.risk ?? "").toLowerCase();
   if (["safe", "low", "medium", "high", "critical"].includes(r)) return r as RiskLevel;
   const s = a.status.toLowerCase();
@@ -55,12 +55,12 @@ const NEVER_DOWNGRADE = new Set(["known-malicious-package", "hidden-unicode", "b
 const INJECTION_RULES = new Set(["llm:prompt_injection", "llm:hidden_instructions"]);
 
 /** The model's stated risk, raised to its own worst finding: a "low" rating with a critical finding is critical. */
-export function llmEffectiveRisk(llm: LlmReview): RiskLevel {
+function llmEffectiveRisk(llm: LlmReview): RiskLevel {
   return (llm.findings ?? []).reduce<RiskLevel>((m, f) => (RISK_RANK[severityToRisk(f.severity)] > RISK_RANK[m] ? severityToRisk(f.severity) : m), llm.risk ?? "safe");
 }
 
 /** Why a static block may not be downgraded, or undefined if it may. */
-export function downgradeBlocker(input: VerdictInput): string | undefined {
+function downgradeBlocker(input: VerdictInput): string | undefined {
   const llm = input.llm;
   if (!input.reviewMayDowngradeStatic) return "not packaged code";
   if (llm.status !== "ok") return "no model review";

@@ -14,7 +14,7 @@ const ANSI = /\u001B\[[0-?]*[ -/]*[@-~]|\u001B\][^\u0007]*(\u0007|\u001B\\)/g;
 // Zero-width and bidi controls, BOM, word joiner, soft hyphen, combining grapheme joiner, Arabic letter mark,
 // line/paragraph separators, blank-rendering fillers, variation selectors (U+FE00-FE0F, U+E0100-E01EF)
 // and tag characters (U+E0000-E007F).
-export const INVISIBLE =
+const INVISIBLE =
   /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF\u00AD\u180E\u034F\u061C\u115F\u1160\u3164\uFFA0\u2800\u2028\u2029\uFE00-\uFE0F]|\uDB40[\uDC00-\uDC7F\uDD00-\uDDEF]/g;
 /** The invisibles that render as a gap: they separate words, so they become a space instead of vanishing. */
 const BLANK = /[\u115F\u1160\u3164\uFFA0\u2800\u2028\u2029]/g;
