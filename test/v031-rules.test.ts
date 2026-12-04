@@ -360,9 +360,11 @@ describe("performance", () => {
       "\\x41".repeat(100_000),
     ];
     for (const c of cases) {
-      const t0 = performance.now();
+      // CPU time, not wall clock: other load on the machine must not fail this.
+      const t0 = process.cpuUsage();
       scanFiles([file("a.js", c), file("a.md", c.slice(0, 100_000))]);
-      expect(performance.now() - t0, c.slice(0, 20)).toBeLessThan(3000);
+      const { user, system } = process.cpuUsage(t0);
+      expect((user + system) / 1000, c.slice(0, 20)).toBeLessThan(3000);
     }
   });
 });
