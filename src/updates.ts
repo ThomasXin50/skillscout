@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { hashInstalledDir, marketplaceDir, readLock } from "./install.js";
 import { skillsDir, type Client, type Scope } from "./paths.js";
@@ -7,6 +8,7 @@ import { vetMcp } from "./vetMcp.js";
 import { vetSkill } from "./vetSkill.js";
 import { fetchSkill } from "./fetchSkill.js";
 import { fetchPlugin, vetPlugin } from "./vetPlugin.js";
+import { walkFiles } from "./walk.js";
 import type { Kind, Verdict } from "./types.js";
 
 export interface UpdateReport {
@@ -164,16 +166,8 @@ export async function checkUpdates(projectDir: string, scope: Scope, client: Cli
 }
 
 async function localFileHashes(dir: string): Promise<Map<string, string>> {
-  const { readdir, readFile } = await import("node:fs/promises");
   const m = new Map<string, string>();
-  async function walk(d: string, prefix: string) {
-    for (const e of await readdir(d, { withFileTypes: true })) {
-      const rel = prefix ? `${prefix}/${e.name}` : e.name;
-      if (e.isDirectory()) await walk(join(d, e.name), rel);
-      else if (e.isFile()) m.set(rel, (await readFile(join(d, e.name))).toString("base64"));
-    }
-  }
-  await walk(dir, "");
+  for await (const f of walkFiles(dir)) m.set(f.rel, (await readFile(f.path)).toString("base64"));
   return m;
 }
 
