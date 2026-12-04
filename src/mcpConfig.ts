@@ -1,13 +1,11 @@
-import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { copyFile, mkdir, readFile, readlink, realpath, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { isDeepStrictEqual, promisify } from "node:util";
+import { isDeepStrictEqual } from "node:util";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
+import { claudeCliHint, execClaude } from "./claudeCli.js";
 import { codexHome, cursorHome, type Client, type Scope } from "./paths.js";
-
-const exec = promisify(execFile);
 
 type McpDoc = { mcpServers?: Record<string, unknown> };
 type McpConfig = Record<string, unknown>;
@@ -91,12 +89,12 @@ export async function setMcpServer(scope: Scope, projectDir: string, name: strin
 
   try {
     if (config) {
-      await exec("claude", ["mcp", "remove", "--scope", "user", name], { timeout: 20000 }).catch((e) => {
+      await execClaude(["mcp", "remove", "--scope", "user", name], { timeout: 20000 }).catch((e) => {
         if ((e as NodeJS.ErrnoException).code === "ENOENT") throw e; // CLI missing: use the fallback below
       });
-      await exec("claude", ["mcp", "add-json", "--scope", "user", name, JSON.stringify(config)], { timeout: 20000 });
+      await execClaude(["mcp", "add-json", "--scope", "user", name, JSON.stringify(config)], { timeout: 20000 });
     } else {
-      await exec("claude", ["mcp", "remove", "--scope", "user", name], { timeout: 20000 });
+      await execClaude(["mcp", "remove", "--scope", "user", name], { timeout: 20000 });
     }
     return "user scope (via `claude mcp`)";
   } catch (e) {
@@ -105,7 +103,7 @@ export async function setMcpServer(scope: Scope, projectDir: string, name: strin
 
   const file = userClaudeJson();
   await editJson(file, name, config, true);
-  return `${file} (edited directly because the claude CLI was not found; restart Claude Code to pick it up; backup at ${file}.skillscout.bak)`;
+  return `${file} (edited directly because the claude CLI was not found; restart Claude Code to pick it up; backup at ${file}.skillscout.bak)${claudeCliHint()}`;
 }
 
 async function editJson(file: string, name: string, config: McpConfig | undefined, backup: boolean): Promise<void> {
