@@ -1,6 +1,6 @@
 {
   "name": "skillscout",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Find, security-vet and pin-install Claude Code skills, MCP servers and plugins for a project. Bundles the skillscout MCP server and the skill that tells Claude when to use it.",
   "author": {
     "name": "ThomasXin50",
@@ -39,7 +39,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "skillscout@0.4.0"
+        "skillscout@0.4.1"
       ],
       "env": {
         "ANTHROPIC_API_KEY": "${user_config.anthropic_api_key}",

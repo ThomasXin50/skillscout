@@ -1,6 +1,6 @@
 {
   "name": "skillscout",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Find, security-vet and pin-install agent skills, MCP servers and plugins for Claude Code, Codex and Cursor",
   "main": "dist/index.js",
   "scripts": {

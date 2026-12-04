@@ -146,7 +146,7 @@ When you enable it, Claude Code asks for two optional settings: an Anthropic API
 **As an MCP server only.**
 
 ```bash
-claude mcp add skillscout --scope user -e ANTHROPIC_API_KEY=sk-ant-... -- npx -y skillscout@0.4.0
+claude mcp add skillscout --scope user -e ANTHROPIC_API_KEY=sk-ant-... -- npx -y skillscout@0.4.1
 ```
 
 The server tells Claude when to use it: before installing any third-party skill, MCP server or plugin, and when you ask what would help. The skill is optional here and repeats that guidance. To add it: `cp -r plugin/skills/skillscout ~/.claude/skills/`.
@@ -156,7 +156,7 @@ The server tells Claude when to use it: before installing any third-party skill,
 ```toml
 [mcp_servers.skillscout]
 command = "npx"
-args = ["-y", "skillscout@0.4.0"]
+args = ["-y", "skillscout@0.4.1"]
 env_vars = ["ANTHROPIC_API_KEY", "GITHUB_TOKEN"]
 ```
 
@@ -169,7 +169,7 @@ For the skill, run `cp -r plugin/skills/skillscout ~/.agents/skills/`.
   "mcpServers": {
     "skillscout": {
       "command": "npx",
-      "args": ["-y", "skillscout@0.4.0"],
+      "args": ["-y", "skillscout@0.4.1"],
       "env": { "ANTHROPIC_API_KEY": "${env:ANTHROPIC_API_KEY}", "GITHUB_TOKEN": "${env:GITHUB_TOKEN}" }
     }
   }
