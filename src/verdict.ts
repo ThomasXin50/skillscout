@@ -1,5 +1,6 @@
 import type { Finding, LlmReview, PartnerAudit, RiskLevel, Severity, Verdict } from "./types.js";
 import { SEVERITY_ORDER } from "./types.js";
+import { isDocFile } from "./fileKind.js";
 import { sanitize } from "./sanitize.js";
 
 const RISK_RANK: Record<RiskLevel, number> = { safe: 0, low: 1, unknown: 2, medium: 2, high: 3, critical: 4 };
@@ -50,7 +51,6 @@ export interface VerdictInput {
 
 /** Signals a model review never overrules. */
 const NEVER_DOWNGRADE = new Set(["known-malicious-package", "hidden-unicode", "bundled-binary"]);
-const DOC_FILE = /\.(md|mdx|markdown|txt)$/i;
 /** Model findings that mean the content tried to steer an agent; never compatible with "allow" or a downgrade. */
 const INJECTION_RULES = new Set(["llm:prompt_injection", "llm:hidden_instructions"]);
 
@@ -72,7 +72,7 @@ export function downgradeBlocker(input: VerdictInput): string | undefined {
   const seen = new Set(llm.reviewedFiles ?? []);
   for (const f of blocking) {
     if (NEVER_DOWNGRADE.has(f.rule) || f.rule.startsWith("decoded:")) return `${f.rule} is never overruled`;
-    if (DOC_FILE.test(f.file)) return `finding in ${f.file}, which is documentation or a tool description`;
+    if (isDocFile(f.file)) return `finding in ${f.file}, which is documentation or a tool description`;
     if (!seen.has(f.file)) return `${f.file} was not part of the model review`;
   }
   return undefined;

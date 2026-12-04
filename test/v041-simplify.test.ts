@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.js";
 import { hashFiles } from "../src/fetchSkill.js";
+import { isCodeFile, isDocFile, isSkillMd } from "../src/fileKind.js";
 import { hashInstalledDir } from "../src/install.js";
 import { selectReviewFiles } from "../src/scan/llm.js";
 import { scanFiles } from "../src/scan/rules.js";
@@ -252,5 +253,47 @@ describe("the order files go to the model review", () => {
       "conf.yaml", "x.mdc", "AGENTS", // neither code nor docs: .mdc is not a doc here
       "z.md", "notes.rst", "notes.txt", // docs: .rst is one here
     ]);
+  });
+});
+
+// ---- file kinds, directly ------------------------------------------------------
+
+describe("fileKind agrees with every expression it replaced", () => {
+  // The regular expressions as they stood at each call site in 0.4.0.
+  const WAS: [string, RegExp, (p: string) => boolean][] = [
+    ["docs: verdict, vetMcp (two places), vetPlugin", /\.(md|mdx|markdown|txt)$/i, (p) => isDocFile(p)],
+    ["docs: scan/rules MARKDOWN", /\.(md|mdx|mdc|markdown|txt)$/i, (p) => isDocFile(p, { mdc: true })],
+    ["docs: scan/llm DOC_FILE", /\.(md|mdx|markdown|txt|rst)$/i, (p) => isDocFile(p, { rst: true })],
+    ["code: vetSkill and cli", /\.(sh|bash|zsh|fish|py|js|mjs|cjs|ts|rb|pl|php|ps1|bat|cmd|go|rs|lua)$/i, (p) => isCodeFile(p, "skill")],
+    ["code: vetPlugin", /\.(sh|bash|zsh|py|js|mjs|cjs|ts|rb|pl|php|ps1|bat|cmd)$/i, (p) => isCodeFile(p, "plugin")],
+    ["code: vetMcp codeFiles", /\.(m?[jt]s|cjs|py)$/i, (p) => isCodeFile(p, "package")],
+    ["code: scan/llm CODE_FILE", /\.(sh|bash|zsh|fish|py|[cm]?[jt]sx?|rb|pl|php|ps1|bat|cmd|go|rs|lua)$/i, (p) => isCodeFile(p, "review")],
+    ["SKILL.md: scan/rules, vetPlugin, fetchSkill, relevance", /(^|\/)SKILL\.md$/, isSkillMd],
+  ];
+  const EXTS = ["md", "mdx", "mdc", "markdown", "txt", "rst", "sh", "bash", "zsh", "fish", "py", "js", "jsx", "mjs", "mjsx", "cjs", "ts", "tsx", "mts", "cts", "rb", "pl", "php", "ps1", "bat", "cmd", "go", "rs", "lua", "json", "yaml", "yml", "toml", "cfg", "html", "png", "zip", "exe", "map", "d", "m", "s"];
+  const NAMES = ["SKILL.md", "skill.md", "SKILL.MD", "XSKILL.md", "SKILL.md.bak", "AGENTS", "AGENTS.md", "CLAUDE.md", ".cursorrules", "Makefile", "Dockerfile", ".md", "md", "a.", "a.min.js", "a.md.js", "a.js.md", "a.d.ts", "a.md ", "a.md\n", "a.py~", "tsx", ""];
+  const DIRS = ["", "a/", "a.md/", "docs/", ".cursor/rules/", "skills/x/", "x.js/y.py/"];
+  const corpus = DIRS.flatMap((d) => [...EXTS.flatMap((e) => [`${d}file.${e}`, `${d}FILE.${e.toUpperCase()}`, `${d}.${e}`, `${d}file${e}`]), ...NAMES.map((n) => d + n)]);
+
+  it.each(WAS)("%s", (_where, was, now) => {
+    expect(corpus.filter((p) => was.test(p) !== now(p))).toEqual([]);
+    expect(corpus.some((p) => was.test(p)) && corpus.some((p) => !was.test(p))).toBe(true); // the corpus exercises both answers
+  });
+
+  it("keeps the differences between callers", () => {
+    const row = (p: string) => [isDocFile(p), isDocFile(p, { mdc: true }), isDocFile(p, { rst: true }), isCodeFile(p, "skill"), isCodeFile(p, "plugin"), isCodeFile(p, "package"), isCodeFile(p, "review")];
+    //                                    doc    +mdc   +rst   skill  plugin package review
+    expect(row("README.md")).toEqual([true, true, true, false, false, false, false]);
+    expect(row(".cursor/rules/x.mdc")).toEqual([false, true, false, false, false, false, false]);
+    expect(row("docs/index.rst")).toEqual([false, false, true, false, false, false, false]);
+    expect(row("AGENTS")).toEqual([false, false, false, false, false, false, false]);
+    expect(row("run.sh")).toEqual([false, false, false, true, true, false, true]);
+    expect(row("main.go")).toEqual([false, false, false, true, false, false, true]);
+    expect(row("conf.fish")).toEqual([false, false, false, true, false, false, true]);
+    expect(row("App.tsx")).toEqual([false, false, false, false, false, false, true]);
+    expect(row("index.mts")).toEqual([false, false, false, false, false, true, true]);
+    expect(row("index.cjs")).toEqual([false, false, false, true, true, true, true]);
+    expect(row("server.py")).toEqual([false, false, false, true, true, true, true]);
+    expect(row("package.json")).toEqual([false, false, false, false, false, false, false]);
   });
 });

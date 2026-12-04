@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { parseFrontmatter, hashFiles, LIMITS } from "./fetchSkill.js";
+import { isCodeFile } from "./fileKind.js";
 import { readLock } from "./install.js";
 import { mcpConfigFile } from "./mcpConfig.js";
 import { CLIENTS, type Client } from "./paths.js";
@@ -13,8 +14,6 @@ import { decide } from "./verdict.js";
 import { unpinnedPackage } from "./vetPlugin.js";
 import { walkFiles } from "./walk.js";
 import type { Finding, LlmReview, LockEntry, RiskLevel, Verdict } from "./types.js";
-
-const CODE_EXT = /\.(sh|bash|zsh|fish|py|js|mjs|cjs|ts|rb|pl|php|ps1|bat|cmd|go|rs|lua)$/i;
 
 interface AuditResult {
   kind: "skill" | "mcp";
@@ -190,7 +189,7 @@ async function auditSkill(dir: string, useLlm: boolean): Promise<AuditResult> {
   const name = sanitize(fm.name ?? dir.split("/").pop(), 100);
   const findings = scanFiles(files);
   for (const s of skipped) findings.push({ rule: "not-scanned", severity: "medium", file: s.path, message: `Not scanned: ${s.reason}` });
-  const codeFiles = files.filter((f) => f.executable || CODE_EXT.test(f.path)).map((f) => f.path);
+  const codeFiles = files.filter((f) => f.executable || isCodeFile(f.path, "skill")).map((f) => f.path);
   const llm: LlmReview = useLlm
     ? await llmReview({ kind: "skill", name, description: sanitize(fm.description, 1200), files })
     : { status: "skipped", reason: "Model review not requested (--llm)." };

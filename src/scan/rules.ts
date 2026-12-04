@@ -1,5 +1,6 @@
 import { sanitize, scanInvisible, stripInvisible, type InvisibleScan } from "../sanitize.js";
 import { parseFrontmatter } from "../fetchSkill.js";
+import { isDocFile, isSkillMd } from "../fileKind.js";
 import { SEVERITY_ORDER, type Finding, type Severity } from "../types.js";
 
 interface LineRule {
@@ -281,8 +282,6 @@ export const LINE_RULES: LineRule[] = [
   { id: "mixed-script", severity: "medium", message: "A word mixes Latin with look-alike Cyrillic or Greek letters", pattern: MIXED_SCRIPT, nonAscii: true },
 ];
 
-/** Documentation: graded as docs (a vendor installer in setup notes is medium, not critical). */
-const MARKDOWN = /\.(md|mdx|mdc|markdown|txt)$/i;
 /** Other text an agent reads as instructions: Codex/Cursor config (agents/openai.yaml, AGENTS, .cursorrules). */
 const INSTRUCTION_TEXT = /\.(ya?ml|toml|json)$|(^|\/)\.?[^./]+$/i;
 
@@ -532,7 +531,8 @@ export function scanFiles(files: ScanInput[]): Finding[] {
     }
 
     const text = f.content.toString("utf8");
-    const isMd = MARKDOWN.test(f.path);
+    // Documentation, .mdc included: graded as docs (a vendor installer in setup notes is medium, not critical).
+    const isMd = isDocFile(f.path, { mdc: true });
     // Instruction rules also cover config and extensionless text (agents/openai.yaml, AGENTS), but not scripts.
     const isInstruction = isMd || (INSTRUCTION_TEXT.test(f.path) && !f.executable && !text.startsWith("#!"));
 
@@ -567,7 +567,7 @@ export function scanFiles(files: ScanInput[]): Finding[] {
           });
         }
       }
-      if (/(^|\/)SKILL\.md$/.test(f.path)) findings.push(...frontmatterFindings(f.path, text));
+      if (isSkillMd(f.path)) findings.push(...frontmatterFindings(f.path, text));
     }
 
     // Physical lines, plus one extra unit per backslash-continued group (see logicalUnits).

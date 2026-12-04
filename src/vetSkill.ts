@@ -1,4 +1,5 @@
 import { fetchSkill, parseFrontmatter } from "./fetchSkill.js";
+import { isCodeFile } from "./fileKind.js";
 import { refId } from "./ref.js";
 import { sanitize } from "./sanitize.js";
 import { llmReview } from "./scan/llm.js";
@@ -8,8 +9,6 @@ import { partnerAudits } from "./sources/skillssh.js";
 import { decide } from "./verdict.js";
 import { loadReusableVet, saveVet } from "./vetCache.js";
 import type { FetchedSkill, SkillRef, VetResult } from "./types.js";
-
-const CODE_EXT = /\.(sh|bash|zsh|fish|py|js|mjs|cjs|ts|rb|pl|php|ps1|bat|cmd|go|rs|lua)$/i;
 
 /**
  * `fetched` is undefined on a cache hit: a commit is immutable, so a verdict for
@@ -37,7 +36,7 @@ export async function vetSkill(ref: SkillRef, opts: { refresh?: boolean } = {}):
     staticFindings.push({ rule: "not-scanned", severity: "medium", file: s.path, message: `Not scanned: ${s.reason}` });
   }
 
-  const codeFiles = fetched.files.filter((f) => f.executable || CODE_EXT.test(f.path)).map((f) => f.path);
+  const codeFiles = fetched.files.filter((f) => f.executable || isCodeFile(f.path, "skill")).map((f) => f.path);
   const hasCode = codeFiles.length > 0;
   const codeNote = `${codeFiles.length} code file(s) that run or get copied into your project, e.g. ${codeFiles.slice(0, 2).join(", ")}`;
   const [llm, audits, provenance] = await Promise.all([

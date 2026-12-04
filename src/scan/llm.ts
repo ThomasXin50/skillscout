@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { z } from "zod";
+import { isCodeFile, isDocFile } from "../fileKind.js";
 import { sanitize } from "../sanitize.js";
 import type { Finding, LlmReview } from "../types.js";
 
@@ -83,14 +84,12 @@ export interface ReviewInput {
 }
 
 const MANIFEST_FILE = /(^|\/)(SKILL\.md|package\.json|plugin\.json|marketplace\.json|hooks\.json|\.mcp\.json|server\.json|pyproject\.toml|setup\.py)$/;
-const CODE_FILE = /\.(sh|bash|zsh|fish|py|[cm]?[jt]sx?|rb|pl|php|ps1|bat|cmd|go|rs|lua)$/i;
-const DOC_FILE = /\.(md|mdx|markdown|txt|rst)$/i;
 
 /** Lower comes first when the input budget is tight: instructions and manifests, then code, then config, then docs. */
 function reviewTier(f: { path: string; content: Buffer }): number {
   if (MANIFEST_FILE.test(f.path)) return 0;
-  if (CODE_FILE.test(f.path) || f.content.subarray(0, 2).toString("latin1") === "#!") return 1;
-  if (!DOC_FILE.test(f.path)) return 2;
+  if (isCodeFile(f.path, "review") || f.content.subarray(0, 2).toString("latin1") === "#!") return 1;
+  if (!isDocFile(f.path, { rst: true })) return 2;
   return 3;
 }
 

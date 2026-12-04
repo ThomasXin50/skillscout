@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isCodeFile, isDocFile } from "./fileKind.js";
 import { sanitize } from "./sanitize.js";
 import { llmReview } from "./scan/llm.js";
 import { capFinding, scanFiles } from "./scan/rules.js";
@@ -204,7 +205,7 @@ export async function vetMcp(name: string, opts: VetMcpOptions = {}): Promise<Ve
     llm,
     partnerAudits: [],
     hasCode,
-    codeFiles: reviewFiles.map((f) => f.path).filter((p) => /\.(m?[jt]s|cjs|py)$/i.test(p)),
+    codeFiles: reviewFiles.map((f) => f.path).filter((p) => isCodeFile(p, "package")),
     reviewReasons,
     // Package source only. Remote servers have tool descriptions (markdown), which never downgrade anyway.
     reviewMayDowngradeStatic: true,
@@ -295,7 +296,6 @@ async function remoteVet(entry: McpServerEntry, remote: McpRemote, probe: boolea
 }
 
 const isBundledDep = (path: string) => path.includes("node_modules/");
-const DOC_EXT = /\.(md|mdx|markdown|txt)$/i;
 /** Reasons that only mean "too big / too many", as opposed to an entry that is odd in itself (link, traversal, encrypted). */
 const SIZE_REASON = /^(file larger than|file too large|file count limit|total size limit)/;
 const MAX_NOT_SCANNED = 25;
@@ -330,7 +330,7 @@ export function notScannedFindings(skipped: { path: string; reason: string }[], 
     .filter((s) => !isBundledDep(s.path))
     .map((s): Finding => {
       const f: Finding = { rule: "not-scanned", severity: "medium", file: sanitize(s.path, 200), message: `Not scanned: ${sanitize(s.reason, 80)}` };
-      return DOC_EXT.test(s.path) && SIZE_REASON.test(s.reason) ? capFinding(f, "package documentation") : f;
+      return isDocFile(s.path) && SIZE_REASON.test(s.reason) ? capFinding(f, "package documentation") : f;
     })
     .sort((a, b) => Number(b.severity === "medium") - Number(a.severity === "medium")); // uncapped first, so the limit below never hides them behind docs
   out.push(...each.slice(0, MAX_NOT_SCANNED));
@@ -354,7 +354,7 @@ export function notScannedFindings(skipped: { path: string; reason: string }[], 
  * which keep full severity.
  */
 export function adjustForPackage(f: Finding): Finding {
-  if (/\.(md|mdx|markdown|txt)$/i.test(f.file) || /^(tests?|__tests__|docs?|examples?)\//.test(f.file)) return capFinding(f, "package documentation or tests");
+  if (isDocFile(f.file) || /^(tests?|__tests__|docs?|examples?)\//.test(f.file)) return capFinding(f, "package documentation or tests");
   // API-wrapper servers routinely read a token and call an API; keep it visible, not blocking.
   if (f.rule === "possible-exfiltration") {
     return { ...f, severity: "medium", message: `${f.message} (common for API servers; check the destination)` };
