@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readlink, realpath, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
@@ -44,24 +44,28 @@ async function readDoc(file: string): Promise<McpDoc> {
   }
 }
 
-/** Write atomically (temp file + rename), optionally keeping a backup of the previous version. */
+/**
+ * Write atomically (temp file + rename), optionally keeping a backup of the previous version.
+ * A symlinked file (dotfiles repo) stays a symlink: the file it points to is the one replaced.
+ * The backup goes next to the path that was asked for, not into the link's target folder.
+ */
 export async function writeAtomic(file: string, text: string, backup = false, mode = 0o600): Promise<void> {
-  await mkdir(dirname(file), { recursive: true });
-  if (backup) await copyFile(file, `${file}.skillscout.bak`).catch(() => {});
-  const tmp = `${file}.skillscout-tmp-${randomBytes(6).toString("hex")}`;
+  const target = await realpath(file).catch(async () => {
+    const link = await readlink(file).catch(() => undefined); // a link whose target does not exist yet
+    return link === undefined ? file : resolve(dirname(file), link);
+  });
+  await mkdir(dirname(target), { recursive: true });
+  if (backup) await copyFile(target, `${file}.skillscout.bak`).catch(() => {});
+  const tmp = `${target}.skillscout-tmp-${randomBytes(6).toString("hex")}`;
   await writeFile(tmp, text, { mode });
-  await rename(tmp, file);
+  await rename(tmp, target);
 }
 
+/** Whether the client's config has a server of that name. A missing file has none; one that cannot be read or parsed is an error. */
 export async function hasMcpServer(scope: Scope, projectDir: string, name: string, client: Client = "claude"): Promise<boolean> {
   const file = mcpConfigFile(scope, projectDir, client);
-  if (client === "codex") {
-    const text = await readText(file).catch(() => undefined);
-    if (text === undefined) return false;
-    return Boolean(codexServers(parseCodex(text, file))[name]);
-  }
-  const doc = await readDoc(file).catch(() => ({}) as McpDoc);
-  return Boolean(doc.mcpServers?.[name]);
+  if (client === "codex") return Boolean(codexServers(parseCodex((await readText(file)) ?? "", file))[name]);
+  return Boolean((await readDoc(file)).mcpServers?.[name]);
 }
 
 /**
@@ -72,7 +76,8 @@ export async function hasMcpServer(scope: Scope, projectDir: string, name: strin
  * it edits ~/.claude.json atomically with a backup, touching only mcpServers.
  */
 export async function setMcpServer(scope: Scope, projectDir: string, name: string, config: McpConfig | undefined, client: Client = "claude"): Promise<string> {
-  if (client === "codex") return setCodexServer(mcpConfigFile(scope, projectDir, "codex"), name, config);
+  // Backups are for user-scope files only: project files are in git.
+  if (client === "codex") return setCodexServer(mcpConfigFile(scope, projectDir, "codex"), name, config, scope === "user");
   if (client === "cursor") {
     const file = mcpConfigFile(scope, projectDir, "cursor");
     await editJson(file, name, config ? toCursorConfig(config) : undefined, scope === "user");
@@ -194,7 +199,7 @@ export function removeCodexTable(text: string, name: string): string {
   return out.join("\n").replace(/\n{3,}/g, "\n\n");
 }
 
-async function setCodexServer(file: string, name: string, config: McpConfig | undefined): Promise<string> {
+async function setCodexServer(file: string, name: string, config: McpConfig | undefined, backup: boolean): Promise<string> {
   const before = (await readText(file)) ?? "";
   const doc = parseCodex(before, file);
 
@@ -223,6 +228,6 @@ async function setCodexServer(file: string, name: string, config: McpConfig | un
     (config ? isDeepStrictEqual(codexServers(after)[name], toCodexConfig(config)) : !(name in codexServers(after)));
   if (!ok) throw unsafe;
 
-  await writeAtomic(file, text, before !== "");
+  await writeAtomic(file, text, backup);
   return file;
 }

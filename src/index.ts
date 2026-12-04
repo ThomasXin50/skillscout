@@ -2,7 +2,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { installMcp, installPlugin, installSkill, uninstall } from "./install.js";
+import { installMcp, installPlugin, installSkill, uninstall, userConfirm } from "./install.js";
 import { parsePluginRef, vetPlugin } from "./vetPlugin.js";
 import { profileProject } from "./profile.js";
 import { parseSkillRef } from "./ref.js";
@@ -248,6 +248,10 @@ server.registerTool(
   },
 );
 
+// When the client supports MCP elicitation, the user is asked in a form and their answer decides: the flags below are then not needed and cannot override a no.
+const confirm = () => userConfirm(server.server);
+const ASKS_USER = " If the client can show a confirmation form, skillscout asks the user itself about review/block verdicts and overwrites; if they decline, do not retry.";
+
 const gateArgs = {
   acknowledge_risk: z.boolean().optional().describe("Set only after the user has seen this item's findings and approved installing it (verdict = review)."),
   force: z.boolean().optional().describe("Set only if the user explicitly insists on installing a BLOCKED item after reviewing its files. Does nothing else: it does not acknowledge a review verdict and does not overwrite files."),
@@ -260,7 +264,7 @@ server.registerTool(
     title: "Install a vetted skill (pinned)",
     description:
       "Installs exactly the vetted content of a skill at the given commit into the agent's skills folder (see client), and records it in skillscout.lock.json. " +
-      "Requires a prior vet_skill for the same ref and sha. Will not overwrite skills it did not install, nor (without overwrite) one that was edited locally or came from a different source. Ask the user before calling.",
+      "Requires a prior vet_skill for the same ref and sha. Will not overwrite skills it did not install, nor (without overwrite) one that was edited locally or came from a different source. Ask the user before calling." + ASKS_USER,
     inputSchema: {
       ref: z.string(),
       sha: z.string().regex(/^[0-9a-f]{40}$/),
@@ -282,6 +286,7 @@ server.registerTool(
           acknowledgeRisk: a.acknowledge_risk,
           force: a.force,
           overwrite: a.overwrite,
+          confirm: confirm(),
         }),
       );
     } catch (e) {
@@ -296,7 +301,7 @@ server.registerTool(
     title: "Install a vetted MCP server (pinned)",
     description:
       "Adds the vetted, version-pinned server config to the agent's MCP config (see client). Secrets are only referenced by environment variable name, never written. " +
-      "Requires a prior vet_mcp_server for the same name and version. Ask the user before calling.",
+      "Requires a prior vet_mcp_server for the same name and version. Ask the user before calling." + ASKS_USER,
     inputSchema: {
       name: z.string(),
       version: z.string(),
@@ -318,6 +323,7 @@ server.registerTool(
           serverName: a.server_name,
           acknowledgeRisk: a.acknowledge_risk,
           force: a.force,
+          confirm: confirm(),
         }),
       );
     } catch (e) {
@@ -351,7 +357,7 @@ server.registerTool(
     title: "Install a vetted plugin (pinned)",
     description:
       "Copies exactly the vetted plugin files into a local 'skillscout' marketplace (~/.claude/skillscout-marketplace) and installs from there with `claude plugin install`, " +
-      "so the installed plugin cannot drift from what was vetted. Requires a prior vet_plugin for the same ref and sha. Ask the user before calling.",
+      "so the installed plugin cannot drift from what was vetted. Requires a prior vet_plugin for the same ref and sha. Ask the user before calling." + ASKS_USER,
     inputSchema: {
       ref: z.string(),
       sha: z.string().regex(/^[0-9a-f]{40}$/),
@@ -365,7 +371,7 @@ server.registerTool(
   },
   async (a) => {
     try {
-      return ok(await installPlugin(a.ref, a.sha, { scope: a.scope, client: clientOf(a.client), projectDir: a.project_dir ?? process.cwd(), acknowledgeRisk: a.acknowledge_risk, force: a.force, overwrite: a.overwrite }));
+      return ok(await installPlugin(a.ref, a.sha, { scope: a.scope, client: clientOf(a.client), projectDir: a.project_dir ?? process.cwd(), acknowledgeRisk: a.acknowledge_risk, force: a.force, overwrite: a.overwrite, confirm: confirm() }));
     } catch (e) {
       return fail(e);
     }
@@ -377,7 +383,7 @@ server.registerTool(
   {
     title: "Uninstall a skill, MCP server or plugin installed by skillscout",
     description:
-      "Removes a skill directory, MCP server entry or plugin that skillscout installed and drops it from the lockfile. Refuses items it did not install, " +
+      "Removes a skill directory, MCP server entry or plugin that skillscout installed and drops it from the lockfile (an MCP entry already removed by hand just loses its lockfile record). Refuses items it did not install, " +
       "and skills edited after install unless force=true (here force only means remove anyway; uninstall has no verdict to waive). Ask the user before calling.",
     inputSchema: {
       kind: z.enum(["skill", "mcp", "plugin"]),

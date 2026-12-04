@@ -1,10 +1,12 @@
-import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, join, resolve, sep } from "node:path";
+import { chmod, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import path, { dirname, join, resolve, sep } from "node:path";
+import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { fetchSkill, hashFiles } from "./fetchSkill.js";
-import { lockfilePath, skillsDir, type Client, type Scope } from "./paths.js";
+import { expandHome, isHomeOrRoot, lockfilePath, skillsDir, type Client, type Scope } from "./paths.js";
 import { parseSkillRef, refId } from "./ref.js";
 import { loadVet } from "./vetCache.js";
-import { hasMcpServer, setMcpServer, writeAtomic } from "./mcpConfig.js";
+import { hasMcpServer, mcpConfigFile, setMcpServer, writeAtomic } from "./mcpConfig.js";
 import { fetchPlugin, parsePluginRef, writePluginFiles } from "./vetPlugin.js";
 import { userClaudeDir } from "./paths.js";
 import { execFile } from "node:child_process";
@@ -25,6 +27,67 @@ export interface InstallOptions {
   force?: boolean;
   /** Replace what is already on disk: a skill edited locally or from a different source, or a plugin copy no lockfile records. */
   overwrite?: boolean;
+  /** Set when the client can ask the user directly (see userConfirm). The user's answer then decides, whatever flags the agent passed. */
+  confirm?: Confirm;
+}
+
+/** What the user is asked to confirm: `action` completes "Do you want to ...". */
+export interface Ask {
+  item: string;
+  verdict: string;
+  reasons: string[];
+  action: string;
+}
+export type Confirm = (ask: Ask) => Promise<boolean>;
+
+/**
+ * A Confirm that asks the user through an MCP elicitation form, or undefined when the
+ * client cannot show one. Anything but an accepted form with the box ticked is a no.
+ */
+export function userConfirm(srv: Pick<Server, "getClientCapabilities" | "elicitInput">): Confirm | undefined {
+  if (!srv.getClientCapabilities()?.elicitation?.form) return undefined;
+  return async (ask) => {
+    const reasons = ask.reasons.slice(0, 3).map((r) => `\n- ${r.slice(0, 300)}`).join("");
+    const r = await srv
+      .elicitInput(
+        {
+          mode: "form",
+          message: `skillscout: ${ask.action}?\nItem: ${ask.item}\nVerdict: ${ask.verdict}${reasons}`,
+          requestedSchema: { type: "object", properties: { confirm: { type: "boolean", title: "Yes, go ahead", default: false } }, required: ["confirm"] },
+        },
+        { timeout: 5 * 60_000 },
+      )
+      .catch((e) => {
+        throw new Error(`Could not ask the user to confirm (${(e as Error).message}). Nothing was changed.`);
+      });
+    return r.action === "accept" && r.content?.confirm === true;
+  };
+}
+
+/**
+ * A step that needs the user's say-so. With `confirm` the user is asked directly and a no stops it,
+ * even if the agent passed the flag. Without it the agent must have passed the flag.
+ */
+async function approve(o: InstallOptions, flag: boolean | undefined, ask: Ask, refusal: string): Promise<void> {
+  if (!o.confirm) {
+    if (!flag) throw new Error(refusal);
+  } else if (!(await o.confirm(ask))) {
+    throw new Error(`The user declined to ${ask.action} (${ask.item}). Nothing was changed; do not retry unless they ask.`);
+  }
+}
+
+/**
+ * The project directory, absolute. Project-scope installs refuse the home directory and filesystem
+ * roots: project_dir defaults to the server's working directory, which is one of those when the
+ * server is started from a user-level config, and "project" files there would be ~/.claude or /.claude.
+ */
+async function projectDirOf(o: { scope: Scope; projectDir: string }): Promise<string> {
+  const dir = expandHome(o.projectDir);
+  const real = (d: string) => realpath(d).catch(() => d);
+  if (o.scope === "project" && (isHomeOrRoot(dir) || isHomeOrRoot(await real(dir), path, await real(homedir())))) {
+    throw new Error(`Refusing a project-scope install into ${dir}: that is the home directory or a filesystem root, not a project. Pass project_dir (the project's absolute path), or use scope "user".`);
+  }
+  return dir;
 }
 
 /**
@@ -45,15 +108,20 @@ const forced = (v: VetResult) => (v.verdict === "block" ? { forced: true as cons
 const commitHint = (o: InstallOptions, lockfile: string, what: string, why = "get the same pinned content") =>
   o.scope === "project" ? { next: `Commit ${lockfile} and ${what} so teammates ${why}.` } : {};
 
-function gate(v: VetResult, o: InstallOptions): void {
-  if (v.verdict === "block" && !o.force) {
-    throw new Error(
+async function gate(v: VetResult, o: InstallOptions): Promise<void> {
+  if (v.verdict === "block") {
+    await approve(
+      o,
+      o.force,
+      { item: v.id, verdict: v.verdict, reasons: v.reasons, action: "install an item skillscout BLOCKED" },
       `Refusing to install ${v.id}: verdict is BLOCK (${v.reasons.join(" ")}). ` +
         "Show the findings to the user. Only retry with force=true if the user explicitly insists after reviewing them.",
     );
-  }
-  if (v.verdict === "review" && !o.acknowledgeRisk) {
-    throw new Error(
+  } else if (v.verdict === "review") {
+    await approve(
+      o,
+      o.acknowledgeRisk,
+      { item: v.id, verdict: v.verdict, reasons: v.reasons, action: "install an item that needs review" },
       `${v.id} needs review (${v.reasons.join(" ")}). Show the findings to the user and retry with acknowledge_risk=true only after they approve.`,
     );
   }
@@ -86,14 +154,16 @@ async function writeLock(scope: Scope, projectDir: string, lock: Lockfile, clien
   await writeJson(lockfilePath(scope, projectDir, client), sorted);
 }
 
-const SKILL_DIR_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+// No trailing dot and no Windows device name (con, nul, com1...): those cannot be directories there.
+const SKILL_DIR_NAME = /^(?!(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$))[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9_-])?$/i;
 
 export const installSkill = serial(async (refStr: string, sha: string, o: InstallOptions) => {
+  o = { ...o, projectDir: await projectDirOf(o) };
   const ref = parseSkillRef(refStr);
   const id = refId(ref);
   const vet = await loadVet("skill", id, sha);
   if (!vet) throw new Error(`No vet result for ${id}@${sha}. Run vet_skill first and pass the sha it returns.`);
-  gate(vet, o);
+  await gate(vet, o);
 
   // Re-fetch at the pinned commit and confirm we install exactly what was vetted.
   const fetched = await fetchSkill({ ...ref, ref: sha, path: vet.path });
@@ -115,14 +185,22 @@ export const installSkill = serial(async (refStr: string, sha: string, o: Instal
   if (exists && !prev && (await hashInstalledDir(dest).catch(() => undefined)) !== vet.contentHash) {
     throw new Error(`${dest} already exists and is not managed by skillscout. Not overwriting it.`);
   }
-  if (exists && prev && !o.overwrite) {
+  if (exists && prev) {
+    const item = { item: id, verdict: vet.verdict, reasons: vet.reasons };
     if (prev.source !== vet.source || prev.path !== vet.path) {
-      throw new Error(
+      await approve(
+        o,
+        o.overwrite,
+        { ...item, action: `replace the installed skill ${dirName} (from ${prev.source}:${prev.path})` },
         `${dest} holds a different skill (${prev.source}:${prev.path}). Ask the user; retry with overwrite=true only if they want it replaced by ${vet.source}:${vet.path}.`,
       );
-    }
-    if ((await hashInstalledDir(dest).catch(() => undefined)) !== prev.contentHash) {
-      throw new Error(`${dest} was modified after install. Ask the user; retry with overwrite=true only if they want those edits overwritten.`);
+    } else if ((await hashInstalledDir(dest).catch(() => undefined)) !== prev.contentHash) {
+      await approve(
+        o,
+        o.overwrite,
+        { ...item, action: `overwrite the local edits in ${dest}` },
+        `${dest} was modified after install. Ask the user; retry with overwrite=true only if they want those edits overwritten.`,
+      );
     }
   }
 
@@ -157,10 +235,11 @@ export const installSkill = serial(async (refStr: string, sha: string, o: Instal
 });
 
 export const installMcp = serial(async (name: string, version: string, o: InstallOptions & { serverName?: string }) => {
+  o = { ...o, projectDir: await projectDirOf(o) };
   const vet = await loadVet("mcp", name, version);
   if (vet && !vet.mcpInstall) throw new Error(`${name}@${version} has no install plan, so it cannot be installed: ${vet.reasons.join(" ")}`);
   if (!vet?.mcpInstall) throw new Error(`No vet result for ${name}@${version}. Run vet_mcp_server first and pass the version it returns.`);
-  gate(vet, o);
+  await gate(vet, o);
 
   const serverName = o.serverName ?? vet.mcpInstall.serverName;
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(serverName)) throw new Error(`Invalid server name: ${serverName}`);
@@ -228,6 +307,7 @@ export async function hashInstalledDir(dir: string): Promise<string> {
  */
 export const uninstall = serial(async (kind: "skill" | "mcp" | "plugin", name: string, o: { scope: Scope; projectDir: string; client?: Client; force?: boolean }) => {
   const client = o.client ?? "claude";
+  o = { ...o, projectDir: expandHome(o.projectDir) };
   const key = `${kind}:${name}`;
   const lock = await readLock(o.scope, o.projectDir, client);
   const entry = lock.entries[key];
@@ -262,8 +342,12 @@ export const uninstall = serial(async (kind: "skill" | "mcp" | "plugin", name: s
       await writeMarketplace();
     }
     removed = `${name}@${MARKETPLACE}`;
-  } else {
+  } else if (await hasMcpServer(o.scope, o.projectDir, name, client)) {
     removed = await setMcpServer(o.scope, o.projectDir, name, undefined, client);
+  } else {
+    // Removed by hand: there is nothing to edit, so only the record goes.
+    removed = mcpConfigFile(o.scope, o.projectDir, client);
+    note = `"${name}" was already gone from ${removed}; removed skillscout's lockfile entry for it.`;
   }
   delete lock.entries[key];
   await writeLock(o.scope, o.projectDir, lock, client);
@@ -336,11 +420,12 @@ async function claude(args: string[], cwd?: string): Promise<string> {
 
 export const installPlugin = serial(async (refStr: string, sha: string, o: InstallOptions) => {
   if ((o.client ?? "claude") !== "claude") throw new Error("Plugins are a Claude Code feature; there is nothing to install them into for Codex or Cursor. Look for the same thing as a skill or MCP server.");
+  o = { ...o, projectDir: await projectDirOf(o) };
   const ref = parsePluginRef(refStr);
   const id = `${ref.owner}/${ref.repo}:${ref.path ?? ""}`;
   const vet = await loadVet("plugin", id, sha);
   if (!vet) throw new Error(`No vet result for ${id}@${sha}. Run vet_plugin first and pass the sha it returns.`);
-  gate(vet, o);
+  await gate(vet, o);
   const fetched = await fetchPlugin({ ...ref, ref: sha, path: vet.path });
   if (fetched.contentHash !== vet.contentHash) throw new Error("Content no longer matches the vetted hash. Re-run vet_plugin.");
   if (!fetched.files.some((f) => f.path === ".claude-plugin/plugin.json")) {
@@ -362,8 +447,11 @@ export const installPlugin = serial(async (refStr: string, sha: string, o: Insta
         `${dest} holds a different version of ${name}, pinned by ${others.join(", ")}. The copy is shared: install that same sha here, or uninstall the plugin there first.`,
       );
     }
-    if (!lock.entries[key] && !o.overwrite) {
-      throw new Error(
+    if (!lock.entries[key]) {
+      await approve(
+        o,
+        o.overwrite,
+        { item: id, verdict: vet.verdict, reasons: vet.reasons, action: `replace the unrecorded copy of ${name} in ${dest}` },
         `${dest} exists with different content and no lockfile skillscout knows of records it (a failed earlier install, or another project's). Ask the user; retry with overwrite=true only if they want it replaced.`,
       );
     }

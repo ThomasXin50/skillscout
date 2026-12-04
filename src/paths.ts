@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import path, { join, resolve } from "node:path";
 
 export function cacheDir(): string {
   return process.env.SKILLSCOUT_CACHE_DIR
@@ -21,6 +21,18 @@ export function cursorHome(): string {
 }
 
 export type Scope = "project" | "user";
+
+/** Make a project_dir absolute. A leading ~ is expanded here: no shell does it for a tool argument. */
+export function expandHome(dir: string, p: typeof path.posix = path, home = homedir()): string {
+  return p.resolve(/^~(?=$|[\\/])/.test(dir) ? p.join(home, dir.slice(1)) : dir);
+}
+
+/** Whether `dir` is the home directory or a filesystem root (/, C:\, \\server\share\): never a project. */
+export function isHomeOrRoot(dir: string, p: typeof path.posix = path, home = homedir()): boolean {
+  const norm = (d: string) => (p.sep === "\\" ? p.resolve(d).toLowerCase() : p.resolve(d));
+  const d = norm(dir);
+  return d === norm(home) || d === norm(p.parse(d).root);
+}
 
 /** The coding agent an install is for. Plugins exist only for Claude Code. */
 export type Client = "claude" | "codex" | "cursor";

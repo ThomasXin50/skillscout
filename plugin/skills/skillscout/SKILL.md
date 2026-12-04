@@ -39,8 +39,12 @@ Each flag does one thing. `force` does not acknowledge a review, and neither rep
 
 Never set `acknowledge_risk`, `force` or `overwrite` on your own judgment, and never carry an approval from one item over to another.
 
+If your client can show a confirmation form (MCP elicitation), skillscout asks the user itself whenever one of these flags would be needed, and their answer decides: a yes needs no flag, and a no cannot be overridden by one. If the result says the user declined, stop; do not retry unless they ask.
+
+A project-scope install is refused when the project directory resolves to the home directory or a filesystem root (the server was started outside a project). Pass `project_dir` with the project's absolute path, or use `scope: "user"` if that is what the user wants.
+
 ## Maintenance
 
 - Run `check_updates` occasionally or when asked. Updates are re-vetted but never applied automatically, so treat an upgrade like a new install.
-- `uninstall` removes only what skillscout installed. If a skill was edited locally, tell the user before passing `force: true`.
+- `uninstall` removes only what skillscout installed. If a skill was edited locally, tell the user before passing `force: true`. An MCP server the user already removed from the config by hand is fine: `uninstall` just clears its lockfile entry.
 - After a project-scope install, pass on the `next` line: commit the lockfile and the installed files so teammates get the same pinned content.
