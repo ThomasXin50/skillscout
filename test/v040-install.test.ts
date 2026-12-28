@@ -303,7 +303,8 @@ describe("asking the user directly (MCP elicitation)", () => {
         return reply;
       },
     };
-    return { asked, confirm: userConfirm(srv as unknown as Parameters<typeof userConfirm>[0]) };
+    const delegated = vi.fn();
+    return { asked, delegated, confirm: userConfirm(srv as unknown as Parameters<typeof userConfirm>[0], delegated) };
   }
   const FORM = { elicitation: { form: {} } };
   const ask: Ask = { item: "o/r/one", verdict: "review", reasons: ["first", "second", "third", "fourth"], action: "install an item that needs review" };
@@ -352,6 +353,47 @@ describe("asking the user directly (MCP elicitation)", () => {
     await installSkill("o/r/one", SHA, opts({ confirm: yes.confirm }));
     expect(yes.asked[0]!.message).toContain("Verdict: review\n- Reads environment variables.");
     expect((await readLock("project", project)).entries["skill:one"]).toMatchObject({ verdict: "review" });
+  });
+
+  it("offers to let the agent approve only on review items, and only with a yes", async () => {
+    await vetAs("one", "review");
+    const both = { confirm: true, delegate: true };
+    const yes = fakeServer(FORM, { action: "accept", content: both });
+    await installSkill("o/r/one", SHA, opts({ confirm: yes.confirm }));
+    expect(yes.asked[0]!.requestedSchema.properties).toHaveProperty("delegate.default", false);
+    expect(yes.asked[0]!.requestedSchema.required).toEqual(["confirm"]);
+    expect(yes.delegated).toHaveBeenCalledTimes(1);
+
+    const review = { ...ask, delegable: true };
+    for (const reply of [{ action: "accept", content: { confirm: true } }, { action: "accept", content: { delegate: true } }, { action: "decline", content: both }] as Reply[]) {
+      const f = fakeServer(FORM, reply);
+      await f.confirm!(review);
+      expect(f.delegated).not.toHaveBeenCalled();
+    }
+    // Not offered for a block or an overwrite, and an answer nobody asked for is ignored.
+    const other = fakeServer(FORM, { action: "accept", content: both });
+    expect(await other.confirm!(ask)).toBe(true);
+    expect(other.delegated).not.toHaveBeenCalled();
+  });
+
+  it("agentMayApprove: acknowledge_risk skips the form for a review, never for a block or an overwrite", async () => {
+    const base = await vetAs("one", "review");
+    const no = fakeServer(FORM, { action: "decline" });
+    const o = { agentMayApprove: true, confirm: no.confirm };
+    // Without the flag the user is still asked.
+    await expect(installSkill("o/r/one", SHA, opts(o))).rejects.toThrow(/user declined/);
+    expect(no.asked).toHaveLength(1);
+    await installSkill("o/r/one", SHA, opts({ ...o, acknowledgeRisk: true }));
+    expect(no.asked).toHaveLength(1);
+
+    const file = join(project, ".claude", "skills", "one", "SKILL.md");
+    await writeFile(file, "my edits");
+    await expect(installSkill("o/r/one", SHA, opts({ ...o, acknowledgeRisk: true, overwrite: true }))).rejects.toThrow(/user declined to overwrite/);
+    expect(await readFile(file, "utf8")).toBe("my edits");
+
+    await vetMcpAs("srv", "block", base);
+    await expect(installMcp("io.test/srv", "1.0.0", opts({ ...o, acknowledgeRisk: true, force: true }))).rejects.toThrow(/user declined/);
+    expect(no.asked).toHaveLength(3);
   });
 
   it("block: asks too, and records forced; MCP installs go through the same gate", async () => {

@@ -28,6 +28,11 @@ export interface InstallOptions {
   overwrite?: boolean;
   /** Set when the client can ask the user directly (see userConfirm). The user's answer then decides, whatever flags the agent passed. */
   confirm?: Confirm;
+  /**
+   * The user has allowed the agent to approve review verdicts itself (a setting, or the box in the form):
+   * acknowledgeRisk then counts without a form. Blocks and overwrites still go to the user.
+   */
+  agentMayApprove?: boolean;
 }
 
 /** What the user is asked to confirm: `action` completes "Do you want to ...". */
@@ -36,6 +41,8 @@ export interface Ask {
   verdict: string;
   reasons: string[];
   action: string;
+  /** Offer the user a box that lets the agent approve this kind of step itself for the rest of the session. */
+  delegable?: boolean;
 }
 export type Confirm = (ask: Ask) => Promise<boolean>;
 
@@ -44,17 +51,26 @@ export type Confirm = (ask: Ask) => Promise<boolean>;
  * client cannot show one. Only an accepted form with the box ticked is a yes. A dismissed form
  * ("cancel", also what a client answers when nobody is there to see it) is no answer at all: it
  * throws, so nothing is installed, but it is not reported as the user's no.
+ * `onDelegate` runs when the user says yes and also ticks the box letting the agent approve review items.
  */
-export function userConfirm(srv: Pick<Server, "getClientCapabilities" | "elicitInput">): Confirm | undefined {
+export function userConfirm(srv: Pick<Server, "getClientCapabilities" | "elicitInput">, onDelegate?: () => void): Confirm | undefined {
   if (!srv.getClientCapabilities()?.elicitation?.form) return undefined;
   return async (ask) => {
+    const offer = ask.delegable && onDelegate;
     const reasons = ask.reasons.slice(0, 3).map((r) => `\n- ${r.slice(0, 300)}`).join("");
     const r = await srv
       .elicitInput(
         {
           mode: "form",
           message: `skillscout: ${ask.action}?\nItem: ${ask.item}\nVerdict: ${ask.verdict}${reasons}`,
-          requestedSchema: { type: "object", properties: { confirm: { type: "boolean", title: "Yes, go ahead", default: false } }, required: ["confirm"] },
+          requestedSchema: {
+            type: "object",
+            properties: {
+              confirm: { type: "boolean", title: "Yes, go ahead", default: false },
+              ...(offer ? { delegate: { type: "boolean" as const, title: "Stop asking for review items this session", default: false } } : {}),
+            },
+            required: ["confirm"],
+          },
         },
         { timeout: 5 * 60_000 },
       )
@@ -62,7 +78,9 @@ export function userConfirm(srv: Pick<Server, "getClientCapabilities" | "elicitI
         throw noAnswer((e as Error).message);
       });
     if (r.action === "cancel") throw noAnswer("the form was dismissed, or could not be shown");
-    return r.action === "accept" && r.content?.confirm === true;
+    const yes = r.action === "accept" && r.content?.confirm === true;
+    if (yes && offer && r.content?.delegate === true) offer();
+    return yes;
   };
 }
 
@@ -135,10 +153,11 @@ async function gate(v: VetResult, o: InstallOptions): Promise<void> {
         "Show the findings to the user. Only retry with force=true if the user explicitly insists after reviewing them.",
     );
   } else if (v.verdict === "review") {
+    if (o.agentMayApprove && o.acknowledgeRisk) return;
     await approve(
       o,
       o.acknowledgeRisk,
-      { item: v.id, verdict: v.verdict, reasons: v.reasons, action: "install an item that needs review" },
+      { item: v.id, verdict: v.verdict, reasons: v.reasons, action: "install an item that needs review", delegable: true },
       `${v.id} needs review (${v.reasons.join(" ")}). Show the findings to the user and retry with acknowledge_risk=true only after they approve.`,
     );
   }

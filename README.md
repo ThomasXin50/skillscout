@@ -41,6 +41,8 @@ The install tools take three approval flags, and each does one thing. `acknowled
 
 If your client supports MCP elicitation, skillscout asks you itself, in a form showing the item, the verdict and the top reasons, whenever one of these approvals is needed. Your answer decides, and a no can't be overridden by a flag. A **block** still needs `force` from the agent first, and then your yes in the form. If the form is dismissed or can't be shown (for example in `claude -p`), nothing is installed, and the agent is told you haven't answered rather than that you said no.
 
+If you'd rather not get a form each time, you can let the agent approve **review** items itself. Tick "Stop asking for review items this session" in the form, or turn it on for good with the plugin's "Let the agent approve installs" setting in `/config` (`SKILLSCOUT_AGENT_APPROVAL=on` without the plugin). The agent is then told to go ahead only with items you said yes to in chat, or when you told it to choose for you, and to report what it installed. skillscout can't check what you said in chat, so this relies on the agent following that. It is off by default and no tool argument can turn it on. **Block** items and overwriting your edits always go to the form.
+
 Skills and plugins are installed by copying exactly the files that were vetted, so they must be fetched whole. skillscout fetches up to 2,000 files, 1 MB a file and 30 MB in all, taking `SKILL.md`, manifests and code before docs and docs before assets. An item that is still over those limits, or that contains symlinks, gets **block** with an "Incomplete" reason, and the install tools refuse it whatever the flags, rather than install a partial copy.
 
 A project-scope install is refused when the project folder is your home folder or a filesystem root, which is what you get when the server starts outside a project. Pass `project_dir`, or use user scope.
@@ -155,7 +157,7 @@ If the model review names a file it wasn't shown, its finding is kept, but the l
 /plugin install skillscout --marketplace ThomasXin50/skillscout
 ```
 
-When you enable it, Claude Code asks for two optional settings: an Anthropic API key, which turns on the model review, and a GitHub token. Both are stored in your system's secure credential store and passed only to the skillscout server.
+When you enable it, Claude Code asks for three optional settings: an Anthropic API key, which turns on the model review, a GitHub token, and whether the agent may approve **review** items without a form. The key and token are stored in your system's secure credential store and passed only to the skillscout server.
 
 **As an MCP server only.**
 
@@ -198,6 +200,7 @@ Environment:
 
 - `ANTHROPIC_API_KEY`: turns on the model review. Without it, items containing code get **review** instead of **allow**. The model is set by `SKILLSCOUT_MODEL` (default `claude-opus-5-5`). Set `SKILLSCOUT_LLM_REVIEW=off` to turn the review off.
 - `GITHUB_TOKEN`, or a logged-in `gh`: higher GitHub rate limits. It is required for plugin search and `include_github` skill search.
+- `SKILLSCOUT_AGENT_APPROVAL`: `on` lets the agent approve **review** items without a form (default off).
 - `SKILLSCOUT_CACHE_DIR`: where quarantine copies and verdicts are kept (default `~/.cache/skillscout`). For MCP packages, the model review is reused for the same package file and skillscout version, while registry and advisory lookups always run again; remote servers are never reused. Skill and plugin verdicts are cached by commit SHA and skillscout version, so vetting something a second time is instant. A cached verdict made without a model review is redone once an API key is set.
 
 ## Files it writes

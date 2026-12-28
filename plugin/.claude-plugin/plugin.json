@@ -32,6 +32,13 @@
       "sensitive": true,
       "required": false,
       "default": ""
+    },
+    "agent_approval": {
+      "type": "boolean",
+      "title": "Let the agent approve installs (optional)",
+      "description": "On: once you have said yes in chat, or told the agent to choose for you, it can install items with a review verdict without a pop-up. Blocked items and overwriting your edits still ask you in a form.",
+      "required": false,
+      "default": false
     }
   },
   "mcpServers": {
@@ -39,11 +46,13 @@
       "command": "npx",
       "args": [
         "-y",
+        "--prefix=${CLAUDE_PLUGIN_ROOT}",
         "skillscout@0.4.1"
       ],
       "env": {
         "ANTHROPIC_API_KEY": "${user_config.anthropic_api_key}",
-        "GITHUB_TOKEN": "${user_config.github_token}"
+        "GITHUB_TOKEN": "${user_config.github_token}",
+        "SKILLSCOUT_AGENT_APPROVAL": "${user_config.agent_approval}"
       }
     }
   },

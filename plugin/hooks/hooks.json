@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "npx -y skillscout@0.4.1 hook session-start",
+            "command": "npx -y \"--prefix=${CLAUDE_PLUGIN_ROOT}\" skillscout@0.4.1 hook session-start",
             "timeout": 30
           }
         ]

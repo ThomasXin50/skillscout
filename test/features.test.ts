@@ -247,9 +247,12 @@ describe("release metadata", () => {
     expect(server.packages[0].version).toBe(pkg.version);
     expect(plugin.version).toBe(pkg.version);
     expect(market.plugins[0].version).toBe(pkg.version);
-    expect(plugin.mcpServers.skillscout.args).toContain(`skillscout@${pkg.version}`);
+    // Without --prefix, npx in a folder whose own package.json has this name and version runs that folder's code.
+    expect(plugin.mcpServers.skillscout.args).toEqual(["-y", "--prefix=${CLAUDE_PLUGIN_ROOT}", `skillscout@${pkg.version}`]);
+    const { unpinnedPackage } = await import("../src/vetPlugin.js");
+    expect(unpinnedPackage("npx", plugin.mcpServers.skillscout.args)).toBeUndefined();
     const hooks = await read("plugin/hooks/hooks.json");
-    for (const h of hooks.hooks.SessionStart.flatMap((m: { hooks: { command: string }[] }) => m.hooks)) expect(h.command).toBe(`npx -y skillscout@${pkg.version} hook session-start`);
+    for (const h of hooks.hooks.SessionStart.flatMap((m: { hooks: { command: string }[] }) => m.hooks)) expect(h.command).toBe(`npx -y "--prefix=\${CLAUDE_PLUGIN_ROOT}" skillscout@${pkg.version} hook session-start`);
   });
 });
 
