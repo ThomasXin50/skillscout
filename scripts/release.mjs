@@ -44,6 +44,11 @@ editJson("plugin/.claude-plugin/plugin.json", (d) => {
   if (i < 0) die(`plugin.json does not pin skillscout@${old}`);
   args[i] = `skillscout@${next}`;
 });
+editJson("plugin/hooks/hooks.json", (d) => {
+  const hooks = d.hooks.SessionStart.flatMap((m) => m.hooks);
+  if (!hooks.some((h) => h.command.includes(`skillscout@${old} `))) die(`hooks.json does not pin skillscout@${old}`);
+  for (const h of hooks) h.command = h.command.split(`skillscout@${old} `).join(`skillscout@${next} `);
+});
 editJson(".claude-plugin/marketplace.json", (d) => {
   for (const p of d.plugins) if (p.name === "skillscout") p.version = next;
 });
@@ -55,7 +60,7 @@ run("npm", ["run", "typecheck"]);
 run("npm", ["test"]); // includes the check that every version agrees
 run("npm", ["run", "build"]);
 
-run("git", ["add", "package.json", "package-lock.json", "server.json", "plugin/.claude-plugin/plugin.json", ".claude-plugin/marketplace.json", "README.md"]);
+run("git", ["add", "package.json", "package-lock.json", "server.json", "plugin/.claude-plugin/plugin.json", "plugin/hooks/hooks.json", ".claude-plugin/marketplace.json", "README.md"]);
 run("git", ["commit", "-m", `Release ${next}`]);
 run("git", ["tag", "-a", `v${next}`, "-m", `v${next}`]);
 

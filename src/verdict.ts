@@ -35,6 +35,8 @@ export interface VerdictInput {
   codeFiles?: string[];
   /** Extra kind-specific reasons that force at least "review". */
   reviewReasons?: string[];
+  /** Set when files were left out of a skill or plugin; forces "block" (install copies only what was fetched). */
+  incomplete?: string;
   /**
    * Packaged code only (MCP packages): a clean model review may lower a static
    * block to "review". Security tools trip pattern rules with their own
@@ -88,6 +90,7 @@ function downgradeBlocker(input: VerdictInput): string | undefined {
  *  - no semantic review AND executable code          -> review (static rules alone are not enough for code)
  *  - semantic review failed with an error            -> review
  *  - semantic review that skipped some files         -> review (a partial review is not a clean one)
+ *  - files left out of a skill or plugin (limits)     -> block (installing would copy a partial item)
  *  - otherwise                                       -> allow
  * "allow" never means "proven safe"; it means nothing we checked raised a flag.
  */
@@ -210,6 +213,11 @@ export function decide(input: VerdictInput): { verdict: Verdict; risk: RiskLevel
           "This is common for security tools, whose detection patterns contain the strings they look for. Check the static findings before installing.",
       );
     }
+  }
+
+  if (input.incomplete) {
+    block = true;
+    reasons.unshift(input.incomplete);
   }
 
   const verdict: Verdict = block ? "block" : review ? "review" : "allow";

@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.js";
-import { hashFiles } from "../src/fetchSkill.js";
+import { hashFiles, LIMITS } from "../src/fetchSkill.js";
 import { isCodeFile, isDocFile, isSkillMd } from "../src/fileKind.js";
 import { hashInstalledDir } from "../src/install.js";
 import { selectReviewFiles } from "../src/scan/llm.js";
@@ -56,6 +56,16 @@ async function auditDemo(files: Record<string, string | Buffer>, setup?: (skill:
   }
   return (JSON.parse(out) as AuditRow[]).find((r) => r.name === "demo")!;
 }
+async function withLimits(l: Partial<typeof LIMITS>, fn: () => Promise<void>) {
+  const saved = { ...LIMITS };
+  Object.assign(LIMITS, l);
+  try {
+    await fn();
+  } finally {
+    Object.assign(LIMITS, saved);
+  }
+}
+
 const notScanned = (r: AuditRow) => r.findings.filter((f) => f.rule === "not-scanned");
 
 describe("audit's walk of a skill directory", () => {
@@ -90,21 +100,25 @@ describe("audit's walk of a skill directory", () => {
 
   it("skips a file over the per-file size limit, and only that one", async () => {
     const r = await auditDemo({ "SKILL.md": SKILL_MD, "at-limit.png": Buffer.alloc(1_000_000), "over.png": Buffer.alloc(1_000_001) });
-    expect(notScanned(r).map((f) => [f.file, f.message])).toEqual([["over.png", "Not scanned: file too large"]]);
+    expect(notScanned(r).map((f) => [f.file, f.message])).toEqual([["over.png", "Not scanned: file larger than 1000000 bytes"]]);
   });
 
   it("stops reading at the total size limit", async () => {
-    const files: Record<string, string | Buffer> = { "SKILL.md": SKILL_MD };
-    for (let i = 0; i < 6; i++) files[`assets/${i}.png`] = Buffer.alloc(900_000);
-    const r = await auditDemo(files);
-    expect(notScanned(r).map((f) => f.message)).toEqual(["Not scanned: total size limit"]);
+    await withLimits({ maxTotalBytes: 5_000_000 }, async () => {
+      const files: Record<string, string | Buffer> = { "SKILL.md": SKILL_MD };
+      for (let i = 0; i < 6; i++) files[`assets/${i}.png`] = Buffer.alloc(900_000);
+      const r = await auditDemo(files);
+      expect(notScanned(r).map((f) => f.message)).toEqual(["Not scanned: total size limit"]);
+    });
   });
 
   it("stops reading at the file count limit", async () => {
-    const files: Record<string, string> = { "SKILL.md": SKILL_MD };
-    for (let i = 0; i < 305; i++) files[`refs/d${i % 3}/f${i}.txt`] = "x\n";
-    const r = await auditDemo(files);
-    expect(notScanned(r).map((f) => f.message)).toEqual(Array(6).fill("Not scanned: file count limit")); // 306 files, 300 read
+    await withLimits({ maxFiles: 300 }, async () => {
+      const files: Record<string, string> = { "SKILL.md": SKILL_MD };
+      for (let i = 0; i < 305; i++) files[`refs/d${i % 3}/f${i}.txt`] = "x\n";
+      const r = await auditDemo(files);
+      expect(notScanned(r).map((f) => f.message)).toEqual(Array(6).fill("Not scanned: file count limit")); // 306 files, 300 read
+    });
   });
 });
 

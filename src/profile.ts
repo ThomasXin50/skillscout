@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { parseFrontmatter } from "./fetchSkill.js";
 import { sanitize } from "./sanitize.js";
 import { parse as parseToml } from "smol-toml";
-import { skillReadDirs, type Client } from "./paths.js";
+import { skillReadDirs, userClaudeDir, type Client } from "./paths.js";
 import { mcpConfigFile } from "./mcpConfig.js";
 
 /**
@@ -25,11 +25,15 @@ export interface InstalledItem {
   description?: string;
   /** Length of name + description, which Claude Code keeps in context for every installed skill. */
   contextChars?: number;
+  /** Set for a skill that comes inside an installed Claude Code plugin: the plugin's name. */
+  plugin?: string;
 }
 
 export interface ContextCost {
-  /** What the numbers cover: skills bundled inside plugins are not counted. */
-  covers: "standalone skills only";
+  /** What the numbers cover: standalone skills, plus the skills of enabled Claude Code plugins. */
+  covers: "standalone and plugin skills";
+  /** How many of `skills` come inside plugins. */
+  pluginSkills: number;
   skills: number;
   skillDescriptionChars: number;
   approxTokens: number;
@@ -61,7 +65,7 @@ export function contextCost(installed: InstalledItem[]): ContextCost {
       : mcpServers > 8
         ? `${mcpServers} project MCP servers; each adds its tool definitions to context.`
         : undefined;
-  return { covers: "standalone skills only", skills: skills.length, skillDescriptionChars: chars, approxTokens, mcpServers, ...(warning ? { warning } : {}) };
+  return { covers: "standalone and plugin skills", pluginSkills: skills.filter((s) => s.plugin).length, skills: skills.length, skillDescriptionChars: chars, approxTokens, mcpServers, ...(warning ? { warning } : {}) };
 }
 
 const JS_DEPS: Record<string, string> = {
@@ -92,7 +96,8 @@ const PY_DEPS: Record<string, string> = {
   anthropic: "claude-api", openai: "openai", pytest: "pytest", sqlalchemy: "sqlalchemy", alembic: "alembic",
   streamlit: "streamlit", pydantic: "pydantic", celery: "celery", mcp: "mcp", playwright: "playwright",
   transformers: "huggingface", "llama-index": "llamaindex", dbt: "dbt", "dbt-core": "dbt", airflow: "airflow",
-  boto3: "aws", "auth0-python": "auth0",
+  boto3: "aws", "auth0-python": "auth0", redis: "redis", "sentry-sdk": "sentry", stripe: "stripe", supabase: "supabase",
+  asyncpg: "postgres", psycopg: "postgres", psycopg2: "postgres", "psycopg2-binary": "postgres", pymongo: "mongodb", motor: "mongodb",
 };
 
 const FILE_SIGNALS: [RegExp, string][] = [
@@ -106,6 +111,8 @@ const FILE_SIGNALS: [RegExp, string][] = [
   [/^project\.godot$/, "godot"], [/^ProjectVersion\.txt$/, "unity"], [/^AndroidManifest\.xml$/, "android"],
   [/^Podfile$|\.xcodeproj$/, "ios"], [/^mix\.exs$/, "elixir"], [/^(cdk\.json|serverless\.ya?ml)$/, "aws"],
   [/^wp-config\.php$/, "wordpress"], [/^shopify\.app\.toml$/, "shopify"],
+  // Rojo projects are "<name>.project.json" (Nx's plain project.json is something else); Wally is the Roblox package manager.
+  [/^wally\.toml$|\.rbxlx?$|\.project\.json$/, "roblox"], [/\.project\.json$/, "rojo"],
 ];
 
 /** Every tag the profiler can emit (kept in step with relevance.ts by a test). */
@@ -119,14 +126,14 @@ const INFRA = new Set(["docker", "docker-compose", "github-actions", "kubernetes
 const FRAMEWORKS = new Set([
   "nextjs", "react", "vue", "nuxt", "svelte", "sveltekit", "angular", "astro", "solid", "remix", "express", "fastify", "hono", "nestjs", "koa",
   "react-native", "expo", "electron", "tauri", "django", "fastapi", "flask", "streamlit", "pytorch", "tensorflow", "rails", "laravel", "flutter",
-  "unity", "godot", "android", "ios", "wordpress", "shopify",
+  "unity", "godot", "roblox", "android", "ios", "wordpress", "shopify",
 ]);
 
 const EXT_LANG: Record<string, string> = {
   ts: "TypeScript", tsx: "TypeScript", js: "JavaScript", jsx: "JavaScript", mjs: "JavaScript", py: "Python",
   rs: "Rust", go: "Go", rb: "Ruby", java: "Java", kt: "Kotlin", swift: "Swift", php: "PHP", cs: "C#",
   cpp: "C++", cc: "C++", c: "C", h: "C", dart: "Dart", scala: "Scala", ex: "Elixir", exs: "Elixir",
-  lua: "Lua", sql: "SQL", vue: "Vue", svelte: "Svelte", tf: "Terraform", sh: "Shell", ipynb: "Jupyter",
+  lua: "Lua", luau: "Luau", sql: "SQL", vue: "Vue", svelte: "Svelte", tf: "Terraform", sh: "Shell", ipynb: "Jupyter",
 };
 
 const SKIP = new Set(["node_modules", ".git", "dist", "build", "out", ".next", ".nuxt", "target", "vendor", ".venv", "venv", "__pycache__", ".turbo", "coverage", ".cache"]);
@@ -241,6 +248,7 @@ async function installedItems(root: string, client: Client): Promise<InstalledIt
     }
    }
   }
+  if (client === "claude") out.push(...(await pluginSkills(root)));
   try {
     const text = await readFile(mcpConfigFile("project", root, client), "utf8");
     const servers = client === "codex"
@@ -249,6 +257,48 @@ async function installedItems(root: string, client: Client): Promise<InstalledIt
     for (const name of Object.keys(servers)) out.push({ name: sanitize(name, 80), kind: "mcp", scope: "project" });
   } catch {
     /* no project MCP config */
+  }
+  return out;
+}
+
+
+/**
+ * Skills inside the Claude Code plugins that load in this project: user-scope plugins, and
+ * project- or local-scope ones installed for this directory. Disabled plugins are left out.
+ * Only names and descriptions are read (frontmatter), as for standalone skills.
+ */
+async function pluginSkills(root: string): Promise<InstalledItem[]> {
+  const base = userClaudeDir();
+  const reg = await readFile(join(base, "plugins", "installed_plugins.json"), "utf8").then((t) => JSON.parse(t) as { plugins?: unknown })
+    .catch(() => undefined);
+  if (!reg?.plugins || typeof reg.plugins !== "object") return [];
+  const enabled: Record<string, unknown> = await readFile(join(base, "settings.json"), "utf8")
+    .then((t) => (JSON.parse(t) as { enabledPlugins?: Record<string, unknown> }).enabledPlugins ?? {})
+    .catch(() => ({}));
+  const out: InstalledItem[] = [];
+  for (const [key, installs] of Object.entries(reg.plugins as Record<string, unknown>)) {
+    if (enabled[key] === false || !Array.isArray(installs)) continue;
+    const inst = installs.find(
+      (i): i is { installPath: string; scope?: string; projectPath?: string } =>
+        !!i && typeof i.installPath === "string" && (i.scope === undefined || i.scope === "user" || (typeof i.projectPath === "string" && resolve(i.projectPath) === resolve(root))),
+    );
+    if (!inst) continue;
+    const plugin = sanitize(key.split("@")[0], 80);
+    const dir = join(inst.installPath, "skills");
+    for (const e of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+      if (!e.isDirectory()) continue;
+      const md = await readFile(join(dir, e.name, "SKILL.md"), "utf8").catch(() => undefined);
+      if (!md) continue;
+      const fm = parseFrontmatter(md);
+      out.push({
+        name: sanitize(fm.name ?? e.name, 80),
+        kind: "skill",
+        scope: inst.scope === undefined || inst.scope === "user" ? "user" : "project",
+        description: sanitize(fm.description, 160),
+        contextChars: String(fm.name ?? e.name).length + String(fm.description ?? "").length,
+        plugin,
+      });
+    }
   }
   return out;
 }

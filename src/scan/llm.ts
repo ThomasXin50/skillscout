@@ -192,6 +192,10 @@ Review the extension above according to your rules and return the JSON verdict.`
       omittedFiles: omitted,
     };
   } catch (e) {
+    // Newer SDKs construct without credentials and fail on the first request instead.
+    if (/Could not resolve authentication method/i.test((e as Error)?.message ?? "")) {
+      return { status: "skipped", reason: "No Anthropic credentials. Set ANTHROPIC_API_KEY to enable semantic review." };
+    }
     if (e instanceof Anthropic.AuthenticationError) {
       return { status: "skipped", reason: "Anthropic credentials were rejected. Set ANTHROPIC_API_KEY to enable semantic review." };
     }

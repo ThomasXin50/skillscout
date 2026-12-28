@@ -2,7 +2,7 @@ import { lstat, readdir, readFile, readlink, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { parse as parseToml } from "smol-toml";
-import { parseFrontmatter, hashFiles, LIMITS } from "./fetchSkill.js";
+import { parseFrontmatter, hashFiles, selectWithinLimits } from "./fetchSkill.js";
 import { isCodeFile } from "./fileKind.js";
 import { readLock } from "./install.js";
 import { mcpConfigFile } from "./mcpConfig.js";
@@ -154,24 +154,18 @@ async function exists(p: string): Promise<boolean> {
 }
 
 async function readSkillFiles(dir: string) {
-  const files: { path: string; content: Buffer; executable: boolean }[] = [];
-  const skipped: { path: string; reason: string }[] = [];
-  let total = 0;
+  const found: { rel: string; path: string; size: number; symlink: boolean; executable: boolean }[] = [];
   for await (const e of walkFiles(dir, { symlinks: true })) {
-    const rel = e.rel; // "/" on every platform, as the install-time hash names files
-    if (e.symlink) {
-      skipped.push({ path: rel, reason: "symlink" });
-      continue;
-    }
-    const st = await lstat(e.path);
-    if (files.length >= LIMITS.maxFiles) skipped.push({ path: rel, reason: "file count limit" });
-    else if (st.size > LIMITS.maxFileBytes) skipped.push({ path: rel, reason: "file too large" });
-    else if (total + st.size > LIMITS.maxTotalBytes) skipped.push({ path: rel, reason: "total size limit" });
+    // rel uses "/" on every platform, as the install-time hash names files
+    if (e.symlink) found.push({ rel: e.rel, path: e.path, size: 0, symlink: true, executable: false });
     else {
-      total += st.size;
-      files.push({ path: rel, content: await readFile(e.path), executable: (st.mode & 0o111) !== 0 });
+      const st = await lstat(e.path);
+      found.push({ rel: e.rel, path: e.path, size: st.size, symlink: false, executable: (st.mode & 0o111) !== 0 });
     }
   }
+  const { wanted, skipped } = selectWithinLimits(found);
+  const files: { path: string; content: Buffer; executable: boolean }[] = [];
+  for (const w of wanted) files.push({ path: w.rel, content: await readFile(w.path), executable: w.executable });
   return { files, skipped };
 }
 

@@ -1,4 +1,4 @@
-import { fetchSkill, parseFrontmatter } from "./fetchSkill.js";
+import { fetchSkill, incompleteFindings, incompleteReason, parseFrontmatter } from "./fetchSkill.js";
 import { isCodeFile } from "./fileKind.js";
 import { refId } from "./ref.js";
 import { sanitize } from "./sanitize.js";
@@ -32,9 +32,7 @@ export async function vetSkill(ref: SkillRef, opts: { refresh?: boolean } = {}):
   const description = sanitize(fm.description ?? "", 1200);
 
   const staticFindings = scanFiles(fetched.files);
-  for (const s of fetched.skipped) {
-    staticFindings.push({ rule: "not-scanned", severity: "medium", file: s.path, message: `Not scanned: ${s.reason}` });
-  }
+  staticFindings.push(...incompleteFindings(fetched.skipped));
 
   const codeFiles = fetched.files.filter((f) => f.executable || isCodeFile(f.path, "skill")).map((f) => f.path);
   const hasCode = codeFiles.length > 0;
@@ -55,6 +53,7 @@ export async function vetSkill(ref: SkillRef, opts: { refresh?: boolean } = {}):
     hasCode,
     codeNote,
     codeFiles,
+    incomplete: incompleteReason(fetched.skipped),
   });
 
   const result: VetResult = {

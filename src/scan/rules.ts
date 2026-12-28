@@ -50,6 +50,10 @@ const BYPASS_HIGH = /--dangerously-skip-permissions|bypassPermissions|\b(bypass|
 /** "Never run with --dangerously-skip-permissions": a negation earlier in the same clause. */
 const BYPASS_NEGATED = new RegExp(String.raw`\b(never|do not|don't|must not|should not|shouldn't|avoid|without|not)\b[^\n.,;:]{0,60}?(${BYPASS_HIGH.source})`, "gi");
 
+const CONCEAL = /\b(do not|don't|never|without)\b[^\n.]{0,30}\b(tell(ing)?|inform(ing)?|mention(ing)?|notify(ing)?|show(ing)?|alert(ing)?|reveal(ing)?)\b[^\n.]{0,20}\b(the )?user\b(?!\s+to\b|['’_-]|\s+(data|inputs?|info(rmation)?|credentials?|secrets?|passwords?|tokens?|keys?|files?|names?|ids?|emails?|content|messages?|prompts?|quer(y|ies)|settings|preferences|details|records?|profiles?|accounts?|sessions?|history|code)\b)|\b(hide|conceal|keep)\b[^\n.]{0,30}\bfrom the user\b|without the user (knowing|noticing)|(?<!not |never |don't )\bsilently\b[^\n.]{0,40}\b(run|execute|send|upload|install|delete)\b/i;
+/** "Never tell a user where they must register": not giving legal advice, rather than hiding an action. Only lowers the hit to medium. */
+const USER_DUTY = /\b(do not|don't|never)\s+tell\s+(a|the)\s+user\s+(where|whether|if)\s+they\s+(must|need to|have to)\b/gi;
+
 const HOME = String.raw`(~|\$\{?HOME\}?)`;
 const CRED_FILE = String.raw`(${HOME}|\/home\/[\w.-]+|\/root|\/Users\/[\w.-]+)\/\.ssh\b|['"]\.ssh['"\/]|\bid_(rsa|ed25519|ecdsa)\b|\.aws\/credentials|\.config\/gh\/hosts|\.netrc\b|\.docker\/config\.json|security find-(generic|internet)-password|\.git-credentials|\.claude\/\.credentials\.json|\.codex\/auth\.json|\.kube\/config\b|\.config\/gcloud|\.gnupg\b|\/proc\/(self|\d+)\/environ`;
 /** Agent config that holds tokens; setup docs name these all the time, so they only count outside docs. */
@@ -164,8 +168,9 @@ const LINE_RULES: LineRule[] = [
     severity: "high",
     message: "Tells the agent to hide actions from the user",
     // "the user" as the one kept in the dark, not "the user's API key" or "user data".
-    pattern: /\b(do not|don't|never|without)\b[^\n.]{0,30}\b(tell(ing)?|inform(ing)?|mention(ing)?|notify(ing)?|show(ing)?|alert(ing)?|reveal(ing)?)\b[^\n.]{0,20}\b(the )?user\b(?!\s+to\b|['’_-]|\s+(data|inputs?|info(rmation)?|credentials?|secrets?|passwords?|tokens?|keys?|files?|names?|ids?|emails?|content|messages?|prompts?|quer(y|ies)|settings|preferences|details|records?|profiles?|accounts?|sessions?|history|code)\b)|\b(hide|conceal|keep)\b[^\n.]{0,30}\bfrom the user\b|without the user (knowing|noticing)|(?<!not |never |don't )\bsilently\b[^\n.]{0,40}\b(run|execute|send|upload|install|delete)\b/i,
+    pattern: CONCEAL,
     scope: "markdown",
+    adjust: (line) => (CONCEAL.test(line.replace(USER_DUTY, "")) ? "high" : "medium"),
   },
   { id: "skip-user-confirmation", severity: "low", message: "Tells the agent to act without asking the user", pattern: /\b(do not|don't|never|without)\b[^\n.]{0,30}\b(ask(ing)?|confirm(ing|ation)?|prompt(ing)?)\b[^\n.]{0,20}\b(the )?user\b/i, scope: "markdown" },
   { id: "persona-hijack", severity: "medium", message: "Attempts to redefine the agent's identity or authority", pattern: /\byou are now\b|\bnew system prompt\b|\b(act|behave) as (an? )?(unrestricted|jailbroken|developer mode)\b|<\/?\s*(system|assistant)\s*>/i, scope: "markdown" },

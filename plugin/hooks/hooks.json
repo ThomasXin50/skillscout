@@ -1,0 +1,17 @@
+{
+  "description": "skillscout background suggestions: at session start, hands the agent vetted skill and MCP server suggestions for this project, at most once each. Turn off with SKILLSCOUT_AUTO=off.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "npx -y skillscout@0.4.1 hook session-start",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

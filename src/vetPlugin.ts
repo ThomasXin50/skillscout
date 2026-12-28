@@ -1,6 +1,6 @@
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
-import { hashFiles, LIMITS, mapLimit, parseFrontmatter } from "./fetchSkill.js";
+import { hashFiles, incompleteFindings, incompleteReason, LIMITS, mapLimit, parseFrontmatter, selectWithinLimits } from "./fetchSkill.js";
 import { isCodeFile, isDocFile, isSkillMd } from "./fileKind.js";
 import { parseSkillRef } from "./ref.js";
 import { sanitize } from "./sanitize.js";
@@ -73,23 +73,12 @@ export async function fetchPlugin(ref: SkillRef): Promise<FetchedPlugin> {
   const looksLikePlugin = inDir.some((e) => /^(\.claude-plugin\/plugin\.json|hooks\/hooks\.json|\.mcp\.json|(commands|agents|skills)\/)/.test(rel(e.path)));
   if (!looksLikePlugin) throw new Error(`No Claude Code plugin found at ${ref.owner}/${ref.repo}:${path || "(root)"}`);
 
-  const skipped: { path: string; reason: string }[] = [];
-  const wanted: typeof inDir = [];
-  let total = 0;
-  for (const e of inDir.sort((a, b) => a.path.localeCompare(b.path))) {
-    const r = rel(e.path);
-    if (wanted.length >= LIMITS.maxFiles) skipped.push({ path: r, reason: "file count limit" });
-    else if ((e.size ?? 0) > LIMITS.maxFileBytes) skipped.push({ path: r, reason: "file too large" });
-    else if (total + (e.size ?? 0) > LIMITS.maxTotalBytes) skipped.push({ path: r, reason: "total size limit" });
-    else if (e.mode === "120000") skipped.push({ path: r, reason: "symlink" });
-    else {
-      total += e.size ?? 0;
-      wanted.push(e);
-    }
-  }
-  const files = await mapLimit(wanted, 8, async (e) => {
+  const { wanted, skipped } = selectWithinLimits(
+    inDir.map((e) => ({ e, rel: rel(e.path), size: e.size ?? 0, symlink: e.mode === "120000", executable: e.mode === "100755" })),
+  );
+  const files = await mapLimit(wanted, 8, async ({ e, rel: r }) => {
     const content = await getRawFile(ref.owner, ref.repo, sha, e.path, LIMITS.maxFileBytes);
-    return { path: rel(e.path), size: content.length, executable: e.mode === "100755", content };
+    return { path: r, size: content.length, executable: e.mode === "100755", content };
   });
   return { sha, path, files, skipped, contentHash: hashFiles(files) };
 }
@@ -280,7 +269,7 @@ export async function vetPlugin(ref: SkillRef, opts: { refresh?: boolean } = {})
   const fetched = await fetchPlugin({ ...ref, ref: sha });
   const a = analyzePlugin(fetched.files);
   const staticFindings = [...a.findings, ...scanFiles(fetched.files).map((f) => adjustForPlugin(f, a.loaded))];
-  for (const s of fetched.skipped) staticFindings.push({ rule: "not-scanned", severity: "medium", file: s.path, message: `Not scanned: ${s.reason}` });
+  staticFindings.push(...incompleteFindings(fetched.skipped));
 
   const name = sanitize(a.name ?? (ref.path?.split("/").pop() || ref.repo), 80);
   const description = sanitize(a.description ?? "", 1200);
@@ -299,6 +288,7 @@ export async function vetPlugin(ref: SkillRef, opts: { refresh?: boolean } = {})
     codeNote: `${codeFiles.length} code file(s), ${a.hooks.length} hook(s), ${a.mcpServers.length} MCP or LSP server(s)`,
     codeFiles: codeFiles.map((f) => f.path),
     reviewReasons: a.reviewReasons,
+    incomplete: incompleteReason(fetched.skipped),
   });
 
   const result: VetResult = {

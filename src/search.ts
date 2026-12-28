@@ -163,8 +163,13 @@ export async function search(opts: SearchOptions): Promise<{ candidates: Candida
   // name ("io.github.github/github-mcp-server"), so those are compared by topic.
   const installed = new Set((opts.exclude ?? []).map((i) => i.name.toLowerCase()));
   const installedMcp = new Set((opts.exclude ?? []).filter((i) => i.kind === "mcp").map((i) => topicKey(i.name)).filter(Boolean));
+  const installedSkills = (opts.exclude ?? []).filter((i) => i.kind === "skill").map((i) => nameTokens(i.name));
   let candidates = [...byRef.values()].filter(
-    (c) => !installed.has(c.name.toLowerCase()) && !installed.has(c.ref.toLowerCase()) && !(c.kind === "mcp" && installedMcp.has(topicKey(c.name.split("/").pop()!))),
+    (c) =>
+      !installed.has(c.name.toLowerCase()) &&
+      !installed.has(c.ref.toLowerCase()) &&
+      !(c.kind === "mcp" && installedMcp.has(topicKey(c.name.split("/").pop()!))) &&
+      !(c.kind === "skill" && installedSkills.some((t) => sameSkillName(t, nameTokens(c.name.split("/").pop()!)))),
   );
   for (const c of candidates) c.score = score(c);
   // The MCP registry has no popularity data; use npm weekly downloads for the strongest candidates.
@@ -315,4 +320,18 @@ export function fold<T extends Candidate>(cands: T[], perRepo = 3): T[] {
   }
   for (const c of out) if (c.alternatives) c.alternatives = c.alternatives.slice(0, 5);
   return out;
+}
+
+function nameTokens(name: string): Set<string> {
+  return new Set(name.toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length > 1));
+}
+
+/**
+ * The same skill under another name: same words in any order, or an installed name of two or more
+ * words plus one extra word, usually a vendor prefix ("react-best-practices" vs "vercel-react-best-practices").
+ * A one-word installed name ("react") never hides a longer candidate ("react-testing").
+ */
+export function sameSkillName(installed: Set<string>, candidate: Set<string>): boolean {
+  if (!installed.size || ![...installed].every((t) => candidate.has(t))) return false;
+  return candidate.size === installed.size || (installed.size >= 2 && candidate.size === installed.size + 1);
 }

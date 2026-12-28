@@ -248,6 +248,8 @@ describe("release metadata", () => {
     expect(plugin.version).toBe(pkg.version);
     expect(market.plugins[0].version).toBe(pkg.version);
     expect(plugin.mcpServers.skillscout.args).toContain(`skillscout@${pkg.version}`);
+    const hooks = await read("plugin/hooks/hooks.json");
+    for (const h of hooks.hooks.SessionStart.flatMap((m: { hooks: { command: string }[] }) => m.hooks)) expect(h.command).toBe(`npx -y skillscout@${pkg.version} hook session-start`);
   });
 });
 

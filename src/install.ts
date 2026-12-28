@@ -41,7 +41,9 @@ export type Confirm = (ask: Ask) => Promise<boolean>;
 
 /**
  * A Confirm that asks the user through an MCP elicitation form, or undefined when the
- * client cannot show one. Anything but an accepted form with the box ticked is a no.
+ * client cannot show one. Only an accepted form with the box ticked is a yes. A dismissed form
+ * ("cancel", also what a client answers when nobody is there to see it) is no answer at all: it
+ * throws, so nothing is installed, but it is not reported as the user's no.
  */
 export function userConfirm(srv: Pick<Server, "getClientCapabilities" | "elicitInput">): Confirm | undefined {
   if (!srv.getClientCapabilities()?.elicitation?.form) return undefined;
@@ -57,10 +59,18 @@ export function userConfirm(srv: Pick<Server, "getClientCapabilities" | "elicitI
         { timeout: 5 * 60_000 },
       )
       .catch((e) => {
-        throw new Error(`Could not ask the user to confirm (${(e as Error).message}). Nothing was changed.`);
+        throw noAnswer((e as Error).message);
       });
+    if (r.action === "cancel") throw noAnswer("the form was dismissed, or could not be shown");
     return r.action === "accept" && r.content?.confirm === true;
   };
+}
+
+function noAnswer(why: string): Error {
+  return new Error(
+    `Could not ask the user to confirm (${why}). Nothing was changed. This is not a no: do not say the user declined. ` +
+      "Tell them it is waiting for their answer in skillscout's form, and try again once they are there and want it.",
+  );
 }
 
 /**
@@ -170,10 +180,13 @@ export const installSkill = serial(async (refStr: string, sha: string, o: Instal
   const id = refId(ref);
   const vet = await loadVet("skill", id, sha);
   if (!vet) throw new Error(`No vet result for ${id}@${sha}. Run vet_skill first and pass the sha it returns.`);
+  refuseIncomplete(vet.skipped ?? [], `${vet.source}:${vet.path}`);
   await gate(vet, o);
 
   // Re-fetch at the pinned commit and confirm we install exactly what was vetted.
   const fetched = await fetchSkill({ ...ref, ref: sha, path: vet.path });
+  refuseIncomplete(fetched.skipped, `${vet.source}:${vet.path}`);
+  if (!fetched.files.some((f) => f.path === "SKILL.md")) throw new Error(`Refusing to install ${vet.source}:${vet.path}: the fetched files have no SKILL.md.`);
   if (fetched.contentHash !== vet.contentHash) {
     throw new Error(`Content at ${sha} no longer matches the vetted content hash. Re-run vet_skill.`);
   }
@@ -425,8 +438,10 @@ export const installPlugin = serial(async (refStr: string, sha: string, o: Insta
   const id = `${ref.owner}/${ref.repo}:${ref.path ?? ""}`;
   const vet = await loadVet("plugin", id, sha);
   if (!vet) throw new Error(`No vet result for ${id}@${sha}. Run vet_plugin first and pass the sha it returns.`);
+  refuseIncomplete(vet.skipped ?? [], `${vet.source}:${vet.path}`);
   await gate(vet, o);
   const fetched = await fetchPlugin({ ...ref, ref: sha, path: vet.path });
+  refuseIncomplete(fetched.skipped, `${vet.source}:${vet.path}`);
   if (fetched.contentHash !== vet.contentHash) throw new Error("Content no longer matches the vetted hash. Re-run vet_plugin.");
   if (!fetched.files.some((f) => f.path === ".claude-plugin/plugin.json")) {
     throw new Error("This plugin has no .claude-plugin/plugin.json, so it cannot be installed from a pinned local copy.");
@@ -498,3 +513,12 @@ export const installPlugin = serial(async (refStr: string, sha: string, o: Insta
     ...commitHint(o, own, join(resolve(o.projectDir), ".claude", "settings.json"), "can install the same pinned sha"),
   };
 });
+
+/** Skills and plugins are installed by copying the fetched files, so a partial fetch would install a broken item. No flag overrides this. */
+function refuseIncomplete(skipped: { path: string; reason: string }[], what: string): void {
+  if (!skipped.length) return;
+  throw new Error(
+    `Refusing to install ${what}: ${skipped.length} file(s) were not fetched (${[...new Set(skipped.map((s) => s.reason))].join(", ")}), e.g. ${skipped.slice(0, 3).map((s) => s.path).join(", ")}. ` +
+      "A partial copy would be broken and partly unvetted. Tell the user it is too large for skillscout to vet; force and overwrite do not change this.",
+  );
+}

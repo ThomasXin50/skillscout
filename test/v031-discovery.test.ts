@@ -146,7 +146,7 @@ describe("profile", () => {
   });
 
   it("says what the context cost covers", () => {
-    expect(contextCost([]).covers).toBe("standalone skills only");
+    expect(contextCost([]).covers).toBe("standalone and plugin skills");
   });
 });
 

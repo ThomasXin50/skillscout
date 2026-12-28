@@ -329,7 +329,7 @@ describe("asking the user directly (MCP elicitation)", () => {
     expect(await fakeServer(FORM, { action: "accept" }).confirm!(ask)).toBe(false);
     expect(await fakeServer(FORM, { action: "accept", content: { confirm: "true" } }).confirm!(ask)).toBe(false);
     expect(await fakeServer(FORM, { action: "decline" }).confirm!(ask)).toBe(false);
-    expect(await fakeServer(FORM, { action: "cancel", content: { confirm: true } }).confirm!(ask)).toBe(false);
+    await expect(fakeServer(FORM, { action: "cancel", content: { confirm: true } }).confirm!(ask)).rejects.toThrow(/Could not ask/);
   });
 
   it("a form that cannot be shown (timeout, client error) stops the install", async () => {
@@ -344,7 +344,7 @@ describe("asking the user directly (MCP elicitation)", () => {
     const no = fakeServer(FORM, { action: "decline" });
     await expect(installSkill("o/r/one", SHA, opts({ acknowledgeRisk: true, confirm: no.confirm }))).rejects.toThrow(/user declined.*do not retry/);
     const cancel = fakeServer(FORM, { action: "cancel" });
-    await expect(installSkill("o/r/one", SHA, opts({ acknowledgeRisk: true, force: true, overwrite: true, confirm: cancel.confirm }))).rejects.toThrow(/user declined/);
+    await expect(installSkill("o/r/one", SHA, opts({ acknowledgeRisk: true, force: true, overwrite: true, confirm: cancel.confirm }))).rejects.toThrow(/Could not ask the user.*not a no/);
     expect((await readLock("project", project)).entries).toEqual({});
     expect(await readdir(project)).toEqual([]);
 

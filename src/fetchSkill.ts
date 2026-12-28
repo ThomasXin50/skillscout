@@ -3,15 +3,76 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { getRawFile, getTree, resolveCommit, type TreeEntry } from "./sources/github.js";
-import { isSkillMd } from "./fileKind.js";
+import { isCodeFile, isDocFile, isSkillMd } from "./fileKind.js";
 import { cacheDir } from "./paths.js";
-import type { FetchedSkill, SkillFile, SkillRef } from "./types.js";
+import { sanitize } from "./sanitize.js";
+import type { FetchedSkill, Finding, SkillFile, SkillRef } from "./types.js";
 
 export const LIMITS = {
-  maxFiles: 300,
+  maxFiles: 2000,
   maxFileBytes: 1_000_000,
-  maxTotalBytes: 5_000_000,
+  maxTotalBytes: 30_000_000,
 };
+
+/**
+ * Fetch order: lower first. When a limit is reached, what gets left out is assets and data,
+ * never the instructions, manifests or code ahead of them in the alphabet (`assets/` sorts before `SKILL.md`).
+ */
+export function fetchRank(rel: string, executable = false): number {
+  if (rel === "SKILL.md" || /^(\.claude-plugin\/plugin\.json|hooks\/hooks\.json|\.mcp\.json|\.lsp\.json)$/.test(rel)) return 0;
+  if (executable || isCodeFile(rel, "review") || isSkillMd(rel) || /^(commands|agents|hooks)\//.test(rel)) return 1;
+  if (isDocFile(rel, { mdc: true, rst: true }) || /\.(json|jsonc|ya?ml|toml|ini|cfg|conf)$/i.test(rel)) return 2;
+  return 3;
+}
+
+export interface LimitCandidate {
+  rel: string;
+  size: number;
+  symlink?: boolean;
+  executable?: boolean;
+}
+
+/** Picks what to fetch within LIMITS, most important files first. `wanted` keeps path order. */
+export function selectWithinLimits<T extends LimitCandidate>(items: T[]): { wanted: T[]; skipped: { path: string; reason: string }[] } {
+  const skipped: { path: string; reason: string }[] = [];
+  const wanted: T[] = [];
+  let total = 0;
+  const ordered = [...items].sort((a, b) => fetchRank(a.rel, a.executable) - fetchRank(b.rel, b.executable) || a.rel.localeCompare(b.rel));
+  for (const it of ordered) {
+    if (it.symlink) skipped.push({ path: it.rel, reason: "symlink" });
+    else if (wanted.length >= LIMITS.maxFiles) skipped.push({ path: it.rel, reason: "file count limit" });
+    else if (it.size > LIMITS.maxFileBytes) skipped.push({ path: it.rel, reason: `file larger than ${LIMITS.maxFileBytes} bytes` });
+    else if (total + it.size > LIMITS.maxTotalBytes) skipped.push({ path: it.rel, reason: "total size limit" });
+    else {
+      total += it.size;
+      wanted.push(it);
+    }
+  }
+  wanted.sort((a, b) => a.rel.localeCompare(b.rel));
+  skipped.sort((a, b) => a.path.localeCompare(b.path));
+  return { wanted, skipped };
+}
+
+/**
+ * A skill or plugin is installed by copying exactly the vetted files, so anything left out
+ * would be missing from the install. One medium finding per reason, not one per file.
+ */
+export function incompleteFindings(skipped: { path: string; reason: string }[]): Finding[] {
+  const byReason = new Map<string, string[]>();
+  for (const s of skipped) byReason.set(s.reason, [...(byReason.get(s.reason) ?? []), s.path]);
+  return [...byReason].map(([reason, paths]) => ({
+    rule: "not-scanned",
+    severity: "medium" as const,
+    file: sanitize(paths[0]!, 200),
+    message: `Not fetched or scanned: ${paths.length} file(s) (${sanitize(reason, 80)}), e.g. ${paths.slice(0, 3).map((p) => sanitize(p, 120)).join(", ")}`,
+  }));
+}
+
+/** The one reason an incomplete item gets; install refuses it whatever the flags. */
+export function incompleteReason(skipped: { path: string; reason: string }[]): string | undefined {
+  if (!skipped.length) return undefined;
+  return `Incomplete: ${skipped.length} file(s) could not be fetched within skillscout's limits (${LIMITS.maxFiles} files, ${LIMITS.maxFileBytes / 1e6} MB a file, ${LIMITS.maxTotalBytes / 1e6} MB in all) or are symlinks, so they were not vetted. skillscout will not install a partial copy.`;
+}
 
 /**
  * Fetch a skill directory at a pinned commit into a quarantine directory.
@@ -33,20 +94,9 @@ export async function fetchSkill(ref: SkillRef): Promise<FetchedSkill> {
   const scoped =
     path === "" ? entries.filter((e) => !e.path.includes("/") || /^(scripts|references|assets|templates)\//.test(e.path)) : entries;
 
-  const skipped: { path: string; reason: string }[] = [];
-  const wanted: { e: TreeEntry; rel: string }[] = [];
-  let total = 0;
-  for (const e of scoped.sort((a, b) => a.path.localeCompare(b.path))) {
-    const rel = e.path.slice(prefix.length);
-    if (wanted.length >= LIMITS.maxFiles) skipped.push({ path: rel, reason: "file count limit" });
-    else if ((e.size ?? 0) > LIMITS.maxFileBytes) skipped.push({ path: rel, reason: `file larger than ${LIMITS.maxFileBytes} bytes` });
-    else if (total + (e.size ?? 0) > LIMITS.maxTotalBytes) skipped.push({ path: rel, reason: "total size limit" });
-    else if (e.mode === "120000") skipped.push({ path: rel, reason: "symlink" });
-    else {
-      total += e.size ?? 0;
-      wanted.push({ e, rel });
-    }
-  }
+  const { wanted, skipped } = selectWithinLimits(
+    scoped.map((e) => ({ e, rel: e.path.slice(prefix.length), size: e.size ?? 0, symlink: e.mode === "120000", executable: e.mode === "100755" })),
+  );
   const files: SkillFile[] = await mapLimit(wanted, 8, async ({ e, rel }) => {
     const content = await getRawFile(ref.owner, ref.repo, sha, e.path, LIMITS.maxFileBytes);
     return { path: rel, size: content.length, executable: e.mode === "100755", content };

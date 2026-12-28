@@ -34,6 +34,7 @@ export const TECH: Record<string, (string | RegExp)[]> = {
   netlify: ["netlify"], "fly-io": ["fly.io"], aws: ["aws"], django: ["django"], fastapi: ["fastapi"], flask: ["flask"], rails: ["rails"],
   laravel: ["laravel"], pytorch: ["pytorch"], tensorflow: ["tensorflow"], terraform: ["terraform"], docker: ["docker"],
   kubernetes: ["kubernetes", "k8s", /\bHelm\b/], shopify: ["shopify"], wordpress: ["wordpress"], unity: ["unity3d", /\bUnity\b/], godot: ["godot"],
+  roblox: ["roblox"], rojo: ["rojo"], luau: ["luau"], sentry: [/\bSentry\b/],
   android: ["android"], ios: ["ios", "xcode"],
   // Languages.
   typescript: ["typescript"], javascript: ["javascript"], python: ["python"], rust: ["rust", /\bCargo\b/], kotlin: ["kotlin"],
@@ -42,12 +43,12 @@ export const TECH: Record<string, (string | RegExp)[]> = {
 };
 const IMPLIES: Record<string, string[]> = {
   nextjs: ["react"], remix: ["react"], "react-native": ["react"], expo: ["react", "react-native"], nuxt: ["vue"], sveltekit: ["svelte"],
-  neon: ["postgres"], supabase: ["postgres"], "docker-compose": ["docker"], helm: ["kubernetes"], ios: ["swift"], unity: ["dotnet"],
+  neon: ["postgres"], supabase: ["postgres"], "docker-compose": ["docker"], helm: ["kubernetes"], ios: ["swift"], unity: ["dotnet"], roblox: ["luau"], rojo: ["roblox", "luau"],
   typescript: ["javascript"], javascript: ["typescript"], rails: ["ruby"], laravel: ["php"], django: ["python"], fastapi: ["python"], flask: ["python"],
 };
 export const LANG_TAGS: Record<string, string> = {
   TypeScript: "typescript", JavaScript: "javascript", Python: "python", Rust: "rust", Go: "go", Swift: "swift", Kotlin: "kotlin",
-  Java: "java", Ruby: "ruby", PHP: "php", "C#": "dotnet", Elixir: "elixir",
+  Java: "java", Ruby: "ruby", PHP: "php", "C#": "dotnet", Elixir: "elixir", Luau: "luau",
 };
 
 const GENERIC = new Set(["skill", "skills", "patterns", "pattern", "best", "practices", "practice", "setup", "guide", "helper", "expert", "pro", "the", "and", "for", "with", "agent", "claude", "code", "dev", "development", "tool", "tools", "mcp", "server"]);

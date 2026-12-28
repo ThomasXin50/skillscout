@@ -9,11 +9,23 @@ It doesn't scrape or host anything. It searches existing catalogs and adds the p
 - **Untrusted text stays out of Claude's context.** Third-party files are only read by the scanners. Claude sees a verdict, never the raw files.
 - **Pinning and re-vetting.** Installs are pinned to a commit or version, checked against the vetted content hash, and recorded in a lockfile. Updates are vetted again before you upgrade. Remote MCP servers are re-probed for changes to their tool lists.
 
+## Background suggestions (plugin)
+
+Installed as a Claude Code plugin, skillscout also works on its own. At the start of each session a hook checks for saved suggestions for the project. The first time, and again when the project's stack or what you have installed changes (or after 14 days), it starts a background job and the session starts as usual. That job profiles the project and searches the catalogs. It keeps only skills and MCP servers whose own description names one of the project's frameworks or services and nothing it doesn't use, leaves out anything already installed (skills inside your plugins included), skills on a topic an installed skill already covers, and items few people use (under 1,000 skills.sh installs or weekly npm downloads, or no usage data), vets up to five, and saves up to three that aren't blocked, along with any updates to things skillscout installed.
+
+In the next session Claude gets them as a short note: what each one is, why it fits, its verdict, the reasons and the exact pin. Claude is told to ask you once, after your first request, and to install only what you approve, through the same install tools and approval forms. Nothing is ever installed by the background job, and nothing is offered twice for the same project. Plugins are never suggested this way, because they can run hooks.
+
+- The background job sends the same technology tags as `recommend`, and nothing else from the project.
+- The model review is off in the background, so it never spends API credit on its own. Set `SKILLSCOUT_AUTO_LLM=on` to turn it on.
+- If a catalog can't be searched (offline, rate limited), nothing is suggested and the job tries again after an hour.
+- Set `SKILLSCOUT_AUTO=off` (for example in the `env` block of `~/.claude/settings.json`) to turn the whole thing off.
+- Saved suggestions live in `<cache>/suggest/`, one JSON file per project.
+
 ## Tools
 
 | Tool | What it does |
 |---|---|
-| `recommend` | Profiles the project, then searches and ranks matching skills, MCP servers and plugins. Returns up to 8 per kind by default. It also reports how much context your installed standalone skills already use |
+| `recommend` | Profiles the project, then searches and ranks matching skills, MCP servers and plugins. Returns up to 8 per kind by default. It also reports how much context your installed skills, including those inside plugins, already use |
 | `profile_project` | Languages, frameworks, services, what's installed, how much context it uses, suggested queries (local only) |
 | `search` | Searches skills.sh / MCP Registry / GitHub directly. Queries are sent verbatim; plugins are Claude Code only |
 | `vet_skill` | Fetches a skill at a fixed commit into a quarantine folder and runs every check → allow / review / block |
@@ -27,7 +39,9 @@ It doesn't scrape or host anything. It searches existing catalogs and adds the p
 
 The install tools take three approval flags, and each does one thing. `acknowledge_risk` is required to install an item whose verdict is **review**. `force` is required to install a **block** item and does nothing else. `overwrite` replaces a skill you edited locally, a skill from a different source, or a leftover plugin copy, and waives no verdict. The agent is told to set each one only after you've said yes to that item.
 
-If your client supports MCP elicitation, skillscout asks you itself, in a form showing the item, the verdict and the top reasons, whenever one of these approvals is needed. Your answer decides, and a no can't be overridden by a flag. A **block** still needs `force` from the agent first, and then your yes in the form.
+If your client supports MCP elicitation, skillscout asks you itself, in a form showing the item, the verdict and the top reasons, whenever one of these approvals is needed. Your answer decides, and a no can't be overridden by a flag. A **block** still needs `force` from the agent first, and then your yes in the form. If the form is dismissed or can't be shown (for example in `claude -p`), nothing is installed, and the agent is told you haven't answered rather than that you said no.
+
+Skills and plugins are installed by copying exactly the files that were vetted, so they must be fetched whole. skillscout fetches up to 2,000 files, 1 MB a file and 30 MB in all, taking `SKILL.md`, manifests and code before docs and docs before assets. An item that is still over those limits, or that contains symlinks, gets **block** with an "Incomplete" reason, and the install tools refuse it whatever the flags, rather than install a partial copy.
 
 A project-scope install is refused when the project folder is your home folder or a filesystem root, which is what you get when the server starts outside a project. Pass `project_dir`, or use user scope.
 
